@@ -1,12 +1,15 @@
 "use client";
 
+import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import { apiFetch } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
 import type {
-  AuditEventResponse,
+  AIOpsSummaryResponse,
+  DocumentListResponse,
   MemberResponse,
   OrganizationResponse,
+  ReviewQueueItemResponse,
 } from "@/types/api";
 import {
   Card,
@@ -17,6 +20,7 @@ import {
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 
 export default function OverviewPage() {
   const activeOrgId = useOrgStore((s) => s.activeOrgId);
@@ -28,17 +32,30 @@ export default function OverviewPage() {
     enabled: Boolean(activeOrgId),
   });
 
+  const docsQuery = useQuery({
+    queryKey: ["org", "documents", activeOrgId, "recent"],
+    queryFn: () => apiFetch<DocumentListResponse>("/api/v1/documents?limit=5"),
+    enabled: Boolean(activeOrgId) && orgQuery.isSuccess,
+  });
+
+  const reviewsQuery = useQuery({
+    queryKey: ["org", "reviews", activeOrgId, "pending"],
+    queryFn: () =>
+      apiFetch<ReviewQueueItemResponse[]>("/api/v1/reviews?status=pending"),
+    enabled: Boolean(activeOrgId) && orgQuery.isSuccess,
+  });
+
   const membersQuery = useQuery({
     queryKey: ["org", "members", activeOrgId],
     queryFn: () =>
       apiFetch<MemberResponse[]>("/api/v1/organizations/current/members"),
-    enabled: Boolean(activeOrgId),
+    enabled: Boolean(activeOrgId) && orgQuery.isSuccess,
   });
 
-  const auditQuery = useQuery({
-    queryKey: ["org", "audit", activeOrgId],
-    queryFn: () => apiFetch<AuditEventResponse[]>("/api/v1/audit?limit=10"),
-    enabled: Boolean(activeOrgId) && orgQuery.data?.role === "admin",
+  const opsQuery = useQuery({
+    queryKey: ["org", "ai-ops", activeOrgId],
+    queryFn: () => apiFetch<AIOpsSummaryResponse>("/api/v1/ai-ops/summary"),
+    enabled: Boolean(activeOrgId) && orgQuery.isSuccess,
   });
 
   if (!activeOrgId) {
@@ -52,26 +69,66 @@ export default function OverviewPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-900">
-          Workspace Overview
-        </h1>
-        <p className="text-sm text-slate-600">
-          Enterprise Document Intelligence &amp; AI-Powered Workflow Automation
-          Platform — Phase 1 Foundation
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-[#111827]">
+            Workspace Overview
+          </h1>
+          <p className="text-sm text-slate-600">
+            Enterprise Document Intelligence, Verification, Knowledge RAG &amp;
+            Workflow Automation
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <Link href="/documents">
+            <Button size="sm">Upload Document</Button>
+          </Link>
+          <Link href="/chat">
+            <Button variant="outline" size="sm">
+              Ask Knowledge Base
+            </Button>
+          </Link>
+        </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card>
           <CardHeader>
-            <CardDescription>Active Organization</CardDescription>
+            <CardDescription>Documents Indexed</CardDescription>
             <CardTitle>
-              {orgQuery.isLoading ? "Loading..." : orgQuery.data?.name ?? "—"}
+              {docsQuery.isLoading ? "..." : (docsQuery.data?.total ?? 0)}
             </CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-slate-500">
-            Slug: <code className="text-slate-700">{orgQuery.data?.slug ?? "—"}</code>
+            Org:{" "}
+            <span className="font-medium text-[#111827]">
+              {orgQuery.data?.name ?? "—"}
+            </span>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardDescription>Pending Human Reviews</CardDescription>
+            <CardTitle>
+              {reviewsQuery.isLoading ? "..." : (reviewsQuery.data?.length ?? 0)}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-slate-500">
+            Low-confidence or validation checks
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardDescription>AI Pipeline Runs</CardDescription>
+            <CardTitle>
+              {opsQuery.isLoading ? "..." : (opsQuery.data?.total_ai_runs ?? 0)}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-slate-500">
+            Avg latency:{" "}
+            {opsQuery.data ? `${opsQuery.data.avg_latency_ms} ms` : "—"}
           </CardContent>
         </Card>
 
@@ -79,62 +136,114 @@ export default function OverviewPage() {
           <CardHeader>
             <CardDescription>Organization Members</CardDescription>
             <CardTitle>
-              {membersQuery.isLoading
-                ? "Loading..."
-                : (membersQuery.data?.length ?? 0)}
+              {membersQuery.isLoading ? "..." : (membersQuery.data?.length ?? 0)}
             </CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-slate-500">
             Your role:{" "}
-            <span className="font-medium capitalize text-slate-700">
+            <span className="font-medium capitalize text-[#111827]">
               {orgQuery.data?.role ?? "—"}
             </span>
           </CardContent>
         </Card>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between">
+            <div>
+              <CardTitle>Recent Documents</CardTitle>
+              <CardDescription>Latest uploads and processing state.</CardDescription>
+            </div>
+            <Link href="/documents" className="text-xs font-medium text-[#0F766E] hover:underline">
+              View all
+            </Link>
+          </CardHeader>
+          <CardContent>
+            {docsQuery.isLoading ? (
+              <p className="text-sm text-slate-500">Loading documents...</p>
+            ) : (docsQuery.data?.items.length ?? 0) === 0 ? (
+              <p className="text-sm text-slate-500">
+                No documents uploaded yet. Upload a PDF, Office doc, or image to
+                begin.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {docsQuery.data!.items.map((d) => (
+                  <Link
+                    key={d.id}
+                    href={`/documents/${d.id}`}
+                    className="flex items-center justify-between py-2.5 text-sm hover:bg-slate-50 px-1 rounded"
+                  >
+                    <div className="min-w-0 pr-3">
+                      <p className="truncate font-medium text-[#111827]">
+                        {d.title}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        {d.document_type_slug ?? d.mime_type}
+                      </p>
+                    </div>
+                    <Badge
+                      variant={
+                        d.status === "approved" || d.status === "validated"
+                          ? "success"
+                          : d.status === "needs_review"
+                            ? "warning"
+                            : "secondary"
+                      }
+                    >
+                      {d.status}
+                    </Badge>
+                  </Link>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
 
         <Card>
-          <CardHeader>
-            <CardDescription>Recent Audit Events</CardDescription>
-            <CardTitle>
-              {orgQuery.data?.role === "admin"
-                ? auditQuery.isLoading
-                  ? "Loading..."
-                  : (auditQuery.data?.length ?? 0)
-                : "Admin only"}
-            </CardTitle>
+          <CardHeader className="flex flex-row items-center justify-between">
+            <div>
+              <CardTitle>Review Queue</CardTitle>
+              <CardDescription>
+                Documents awaiting human verification.
+              </CardDescription>
+            </div>
+            <Link href="/reviews" className="text-xs font-medium text-[#0F766E] hover:underline">
+              Open queue
+            </Link>
           </CardHeader>
-          <CardContent className="text-xs text-slate-500">
-            Tenant isolation enforced via PostgreSQL RLS
+          <CardContent>
+            {reviewsQuery.isLoading ? (
+              <p className="text-sm text-slate-500">Loading review queue...</p>
+            ) : (reviewsQuery.data?.length ?? 0) === 0 ? (
+              <p className="text-sm text-slate-500">
+                No pending human reviews right now.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100">
+                {reviewsQuery.data!.slice(0, 5).map((r) => (
+                  <Link
+                    key={r.id}
+                    href={`/reviews/${r.id}`}
+                    className="flex items-center justify-between py-2.5 text-sm hover:bg-slate-50 px-1 rounded"
+                  >
+                    <div className="min-w-0 pr-3">
+                      <p className="truncate font-medium text-[#111827]">
+                        {r.document_title ?? r.document_id}
+                      </p>
+                      <p className="truncate text-xs text-slate-500">
+                        {r.reason}
+                      </p>
+                    </div>
+                    <Badge variant="warning">Review</Badge>
+                  </Link>
+                ))}
+              </div>
+            )}
           </CardContent>
         </Card>
       </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Platform Foundation Status</CardTitle>
-          <CardDescription>
-            Capabilities active in Phase 1 versus upcoming phases.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-3 text-sm">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <span>Authentication, Sessions &amp; Organization RBAC</span>
-            <Badge variant="success">Active (Phase 1)</Badge>
-          </div>
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <span>PostgreSQL RLS &amp; Background Job Queue</span>
-            <Badge variant="success">Active (Phase 1)</Badge>
-          </div>
-          <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-            <span>Document Upload, Preview &amp; Parsing</span>
-            <Badge variant="outline">Planned (Phase 2)</Badge>
-          </div>
-          <div className="flex items-center justify-between">
-            <span>AI Extraction, Validation, Human Review &amp; RAG</span>
-            <Badge variant="outline">Planned (Phases 3–6)</Badge>
-          </div>
-        </CardContent>
-      </Card>
     </div>
   );
 }

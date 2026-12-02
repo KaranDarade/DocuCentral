@@ -9,9 +9,9 @@ export interface ButtonProps
 
 const variantClasses: Record<NonNullable<ButtonProps["variant"]>, string> = {
   default:
-    "bg-slate-900 text-white hover:bg-slate-800 focus-visible:ring-slate-900",
+    "bg-[#0F766E] text-white hover:bg-[#0D655E] focus-visible:ring-[#0F766E]",
   outline:
-    "border border-slate-300 bg-white text-slate-900 hover:bg-slate-50 focus-visible:ring-slate-400",
+    "border border-slate-300 bg-white text-[#111827] hover:bg-slate-50 focus-visible:ring-slate-400",
   ghost: "text-slate-700 hover:bg-slate-100 focus-visible:ring-slate-400",
   destructive:
     "bg-red-600 text-white hover:bg-red-700 focus-visible:ring-red-600",

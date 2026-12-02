@@ -38,20 +38,56 @@ class Settings(BaseSettings):
     session_cookie_name: str = "docucentral_session"
     session_cookie_secure: bool = False  # True in HTTPS production
 
-    # D5: Password reset
+    # Trust proxy headers (X-Forwarded-For / X-Real-IP) only behind Next.js/reverse proxy
+    trust_proxy_headers: bool = False
+
+    # D5: Password reset & Email
     email_provider: str = "console"
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_from_email: str = "noreply@docucentral.local"
+    smtp_use_tls: bool = True
     password_reset_ttl_minutes: int = 20
+    org_invite_ttl_hours: int = 72
     frontend_url: str = "http://localhost:3000"
 
-    # Rate limiting (Phase 1 single-instance in-memory sliding window)
+    # Rate limiting (bounded in-memory sliding window)
     auth_rate_limit_max_requests: int = 20
     auth_rate_limit_window_seconds: int = 60
+    auth_rate_limit_max_buckets: int = 10000
 
-    # Background worker
+    # Background worker & reconciler
     worker_id: str = "worker-local-1"
     worker_poll_interval_seconds: float = 5.0
+    worker_reaper_interval_seconds: float = 30.0
     worker_lease_seconds: int = 120
     worker_max_concurrent_jobs: int = 1
+
+    # Storage & Document ingestion
+    storage_backend: str = "local"  # "local" | "s3"
+    local_storage_dir: str = "./data/storage"
+    s3_bucket: str | None = None
+    s3_region: str = "us-east-1"
+    s3_endpoint_url: str | None = None
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
+    max_upload_size_bytes: int = 50 * 1024 * 1024
+    upload_intent_ttl_minutes: int = 15
+
+    # AI Providers, Extraction, RAG & Webhooks
+    ai_provider: str = "deterministic"  # "deterministic" | "ollama" | "gemini" | "openai"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_chat_model: str = "qwen3:4b"
+    ollama_embed_model: str = "nomic-embed-text:latest"
+    gemini_api_key: str | None = None
+    gemini_chat_model: str = "gemini-2.5-flash"
+    openai_api_key: str | None = None
+    openai_chat_model: str = "gpt-4o-mini"
+    extraction_review_confidence_threshold: float = 0.80
+    rag_embedding_dim: int = 768
+    webhook_allow_private_ips: bool = False
 
 
 @lru_cache

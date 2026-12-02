@@ -49,7 +49,7 @@ describe("DashboardLayout", () => {
     });
   });
 
-  it("renders organization switcher and disabled future-phase modules when authenticated", async () => {
+  it("renders organization switcher and active platform navigation when authenticated", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn().mockImplementation((url: string) => {
@@ -66,6 +66,14 @@ describe("DashboardLayout", () => {
                 },
                 active_organization_id: "org-1",
               }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("/api/v1/notifications")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ items: [], unread_count: 2 }),
               { status: 200, headers: { "Content-Type": "application/json" } },
             ),
           );
@@ -99,7 +107,15 @@ describe("DashboardLayout", () => {
         "org-1",
       );
     });
-    expect(screen.getByText("Phase 2")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /documents/i })).toHaveAttribute(
+      "href",
+      "/documents",
+    );
+    expect(screen.getByRole("link", { name: /human review/i })).toHaveAttribute(
+      "href",
+      "/reviews",
+    );
+    expect(screen.getByRole("link", { name: /audit log/i })).toBeInTheDocument();
   });
 
   it("resets stale activeOrgId when user is removed from the selected organization", async () => {

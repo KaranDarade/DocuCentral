@@ -5,7 +5,11 @@ import { useRouter } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
-import type { OrganizationResponse } from "@/types/api";
+import type {
+  AuthResponse,
+  OrganizationResponse,
+  SessionResponse,
+} from "@/types/api";
 import {
   Card,
   CardContent,
@@ -17,15 +21,30 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 
 export default function SettingsPage() {
   const router = useRouter();
   const queryClient = useQueryClient();
   const { activeOrgId, setActiveOrgId } = useOrgStore();
   const [nameOverride, setNameOverride] = useState<string | null>(null);
+  const [fullNameOverride, setFullNameOverride] = useState<string | null>(null);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [loggingOutAll, setLoggingOutAll] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
+
+  const authQuery = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: () => apiFetch<AuthResponse>("/api/v1/auth/me"),
+  });
+
+  const sessionsQuery = useQuery({
+    queryKey: ["auth", "sessions"],
+    queryFn: () => apiFetch<SessionResponse[]>("/api/v1/auth/sessions"),
+  });
 
   const orgQuery = useQuery({
     queryKey: ["org", "current", activeOrgId],
@@ -34,8 +53,83 @@ export default function SettingsPage() {
     enabled: Boolean(activeOrgId),
   });
 
-  const currentName = nameOverride ?? orgQuery.data?.name ?? "";
+  const currentOrgName = nameOverride ?? orgQuery.data?.name ?? "";
+  const currentFullName = fullNameOverride ?? authQuery.data?.user.full_name ?? "";
   const isAdmin = orgQuery.data?.role === "admin";
+
+  async function handleSaveProfile(e: React.FormEvent) {
+    e.preventDefault();
+    setMsg(null);
+    setErr(null);
+    try {
+      await apiFetch<AuthResponse>("/api/v1/auth/me", {
+        method: "PATCH",
+        body: JSON.stringify({ full_name: currentFullName }),
+      });
+      setFullNameOverride(null);
+      setMsg("Profile updated.");
+      await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
+    } catch (error) {
+      setErr(
+        error instanceof ApiError ? error.message : "Unable to update profile.",
+      );
+    }
+  }
+
+  async function handleChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setMsg(null);
+    setErr(null);
+    setChangingPassword(true);
+    try {
+      const res = await apiFetch<{ message: string }>(
+        "/api/v1/auth/change-password",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            current_password: currentPassword,
+            new_password: newPassword,
+          }),
+        },
+      );
+      setCurrentPassword("");
+      setNewPassword("");
+      setMsg(res.message);
+      await queryClient.invalidateQueries({ queryKey: ["auth", "sessions"] });
+    } catch (error) {
+      setErr(
+        error instanceof ApiError
+          ? error.message
+          : "Unable to change password.",
+      );
+    } finally {
+      setChangingPassword(false);
+    }
+  }
+
+  async function handleRevokeSession(sessionId: string, isCurrent: boolean) {
+    setMsg(null);
+    setErr(null);
+    try {
+      await apiFetch(`/api/v1/auth/sessions/${sessionId}`, {
+        method: "DELETE",
+      });
+      if (isCurrent) {
+        setActiveOrgId(null);
+        queryClient.clear();
+        router.replace("/login");
+        return;
+      }
+      setMsg("Session revoked.");
+      await queryClient.invalidateQueries({ queryKey: ["auth", "sessions"] });
+    } catch (error) {
+      setErr(
+        error instanceof ApiError
+          ? error.message
+          : "Unable to revoke session.",
+      );
+    }
+  }
 
   async function handleSaveOrg(e: React.FormEvent) {
     e.preventDefault();
@@ -44,7 +138,7 @@ export default function SettingsPage() {
     try {
       await apiFetch<OrganizationResponse>("/api/v1/organizations/current", {
         method: "PATCH",
-        body: JSON.stringify({ name: currentName }),
+        body: JSON.stringify({ name: currentOrgName }),
       });
       setNameOverride(null);
       setMsg("Organization settings updated.");
@@ -88,14 +182,86 @@ export default function SettingsPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-semibold text-slate-900">Settings</h1>
+        <h1 className="text-xl font-semibold text-[#111827]">Settings</h1>
         <p className="text-sm text-slate-600">
-          Organization configuration and session security controls.
+          Account profile, password security, active sessions, and organization
+          configuration.
         </p>
       </div>
 
       {msg && <Alert variant="success">{msg}</Alert>}
       {err && <Alert variant="error">{err}</Alert>}
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card>
+          <CardHeader>
+            <CardTitle>Account Profile</CardTitle>
+            <CardDescription>
+              Update your display name across DocuCentral workspaces.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form onSubmit={handleSaveProfile} className="space-y-4">
+              <div className="space-y-1.5">
+                <Label htmlFor="user-email">Email</Label>
+                <Input
+                  id="user-email"
+                  value={authQuery.data?.user.email ?? ""}
+                  disabled
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="user-full-name">Full Name</Label>
+                <Input
+                  id="user-full-name"
+                  value={currentFullName}
+                  onChange={(e) => setFullNameOverride(e.target.value)}
+                  required
+                  minLength={2}
+                />
+              </div>
+              <Button type="submit">Update Profile</Button>
+            </form>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Change Password</CardTitle>
+            <CardDescription>
+              Updating your password revokes all other active sessions.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form onSubmit={handleChangePassword} className="space-y-4">
+              <div className="space-y-1.5">
+                <Label htmlFor="current-password">Current Password</Label>
+                <Input
+                  id="current-password"
+                  type="password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="new-password">New Password</Label>
+                <Input
+                  id="new-password"
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  required
+                  minLength={10}
+                />
+              </div>
+              <Button type="submit" disabled={changingPassword}>
+                {changingPassword ? "Updating..." : "Update Password"}
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+      </div>
 
       {activeOrgId && (
         <Card>
@@ -111,7 +277,7 @@ export default function SettingsPage() {
                 <Label htmlFor="org-name">Organization Name</Label>
                 <Input
                   id="org-name"
-                  value={currentName}
+                  value={currentOrgName}
                   disabled={!isAdmin}
                   onChange={(e) => setNameOverride(e.target.value)}
                 />
@@ -124,19 +290,55 @@ export default function SettingsPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Session Security</CardTitle>
+          <CardTitle>Active Sessions</CardTitle>
           <CardDescription>
-            Revoke all active sessions across every browser and device.
+            Inspect signed-in browsers and revoke individual sessions or sign out
+            everywhere.
           </CardDescription>
         </CardHeader>
-        <CardContent>
-          <Button
-            variant="destructive"
-            onClick={handleLogoutAll}
-            disabled={loggingOutAll}
-          >
-            {loggingOutAll ? "Signing out..." : "Sign out all sessions"}
-          </Button>
+        <CardContent className="space-y-4">
+          {sessionsQuery.isLoading ? (
+            <p className="text-sm text-slate-500">Loading sessions...</p>
+          ) : (sessionsQuery.data?.length ?? 0) > 0 ? (
+            <div className="divide-y divide-slate-100">
+              {sessionsQuery.data!.map((s) => (
+                <div
+                  key={s.id}
+                  className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate font-medium text-[#111827]">
+                        {s.ip_address ?? "Unknown IP"}
+                      </span>
+                      {s.is_current && <Badge variant="success">Current</Badge>}
+                    </div>
+                    <p className="truncate text-xs text-slate-500">
+                      Last active {new Date(s.last_seen_at).toLocaleString()}
+                      {s.user_agent ? ` · ${s.user_agent}` : ""}
+                    </p>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleRevokeSession(s.id, s.is_current)}
+                  >
+                    Revoke
+                  </Button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          <div className="pt-2">
+            <Button
+              variant="destructive"
+              onClick={handleLogoutAll}
+              disabled={loggingOutAll}
+            >
+              {loggingOutAll ? "Signing out..." : "Sign out all sessions"}
+            </Button>
+          </div>
         </CardContent>
       </Card>
     </div>

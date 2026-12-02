@@ -19,4 +19,9 @@ psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<-E
             CREATE ROLE docucentral_queue_definer NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS;
         END IF;
     END \$\$;
+
+    ALTER SCHEMA public OWNER TO docucentral_migrator;
+    GRANT USAGE, CREATE ON SCHEMA public TO docucentral_migrator;
+    GRANT docucentral_queue_definer TO docucentral_migrator WITH INHERIT FALSE;
+    GRANT docucentral_app, docucentral_worker TO docucentral_migrator WITH ADMIN OPTION;
 EOSQL

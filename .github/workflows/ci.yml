@@ -49,15 +49,31 @@ jobs:
 
       - name: Ruff lint & format check
         run: |
-          uv run ruff check app tests
-          uv run ruff format --check app tests
+          uv run ruff check app tests benchmarks
+          uv run ruff format --check app tests benchmarks
 
       - name: Mypy strict type check
         run: uv run mypy app
 
+      - name: Provision least-privilege PostgreSQL roles
+        env:
+          PGPASSWORD: ci_postgres_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d docucentral_test -v ON_ERROR_STOP=1 <<'EOSQL'
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE ROLE docucentral_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD 'ci_migrator_pw';
+            CREATE ROLE docucentral_app LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD 'app_pw';
+            CREATE ROLE docucentral_worker LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD 'wrk_pw';
+            CREATE ROLE docucentral_queue_definer NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS;
+            ALTER SCHEMA public OWNER TO docucentral_migrator;
+            GRANT USAGE, CREATE ON SCHEMA public TO docucentral_migrator;
+            GRANT docucentral_queue_definer TO docucentral_migrator WITH INHERIT FALSE;
+            GRANT docucentral_app, docucentral_worker TO docucentral_migrator WITH ADMIN OPTION;
+          EOSQL
+
       - name: Alembic upgrade, downgrade, and re-upgrade
         env:
-          MIGRATOR_DATABASE_URL: postgresql+asyncpg://postgres:ci_postgres_password@127.0.0.1:5432/docucentral_test
+          MIGRATOR_DATABASE_URL: postgresql+asyncpg://docucentral_migrator:ci_migrator_pw@127.0.0.1:5432/docucentral_test
           DATABASE_URL: postgresql+asyncpg://docucentral_app:app_pw@127.0.0.1:5432/docucentral_test
           SECRET_KEY: ci-secret-key-at-least-thirty-two-chars-long
         run: |
@@ -109,3 +125,108 @@ jobs:
 
       - name: Production Next.js build
         run: pnpm build
+
+  e2e:
+    name: Full-Stack Playwright E2E
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: docucentral_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d docucentral_e2e"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Docker Compose configuration
+        run: docker compose config --quiet
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.5.x"
+          enable-cache: true
+          cache-dependency-glob: "backend/uv.lock"
+
+      - name: Provision PostgreSQL roles
+        env:
+          PGPASSWORD: ci_postgres_password
+        run: |
+          psql -h 127.0.0.1 -U postgres -d docucentral_e2e -v ON_ERROR_STOP=1 <<'EOSQL'
+            CREATE EXTENSION IF NOT EXISTS vector;
+            CREATE ROLE docucentral_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD 'ci_migrator_pw';
+            CREATE ROLE docucentral_app LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD 'app_pw';
+            CREATE ROLE docucentral_worker LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD 'wrk_pw';
+            CREATE ROLE docucentral_queue_definer NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS;
+            ALTER SCHEMA public OWNER TO docucentral_migrator;
+            GRANT USAGE, CREATE ON SCHEMA public TO docucentral_migrator;
+            GRANT docucentral_queue_definer TO docucentral_migrator WITH INHERIT FALSE;
+            GRANT docucentral_app, docucentral_worker TO docucentral_migrator WITH ADMIN OPTION;
+          EOSQL
+
+      - name: Install backend and run migrations
+        working-directory: backend
+        env:
+          MIGRATOR_DATABASE_URL: postgresql+asyncpg://docucentral_migrator:ci_migrator_pw@127.0.0.1:5432/docucentral_e2e
+          DATABASE_URL: postgresql+asyncpg://docucentral_app:app_pw@127.0.0.1:5432/docucentral_e2e
+          SECRET_KEY: ci-e2e-secret-key-at-least-thirty-two-chars-long
+        run: |
+          uv python install 3.12
+          uv sync --frozen
+          uv run alembic upgrade head
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: "frontend/pnpm-lock.yaml"
+
+      - name: Install frontend, build, and run Playwright E2E
+        working-directory: frontend
+        env:
+          BACKEND_INTERNAL_URL: http://127.0.0.1:8100
+          PLAYWRIGHT_BASE_URL: http://127.0.0.1:3100
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install chromium --with-deps
+          pnpm build
+          STORAGE_TMP="$(mktemp -d)"
+          SECRET_KEY="ci-e2e-secret-key-at-least-thirty-two-chars-long" \
+          DATABASE_URL="postgresql+asyncpg://docucentral_app:app_pw@127.0.0.1:5432/docucentral_e2e" \
+          WORKER_DATABASE_URL="postgresql+asyncpg://docucentral_worker:wrk_pw@127.0.0.1:5432/docucentral_e2e" \
+          LOCAL_STORAGE_DIR="$STORAGE_TMP" \
+          AI_PROVIDER="deterministic" \
+          WORKER_POLL_INTERVAL_SECONDS="0.5" \
+          WORKER_MAX_CONCURRENT_JOBS="2" \
+          CORS_ORIGINS='["http://127.0.0.1:3100"]' \
+          FRONTEND_URL="http://127.0.0.1:3100" \
+          bash -c '
+            ../backend/.venv/bin/uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8100 &
+            API_PID=$!
+            ../backend/.venv/bin/python -m app.processing.worker &
+            WRK_PID=$!
+            pnpm exec next start -H 127.0.0.1 -p 3100 &
+            WEB_PID=$!
+            trap "kill $API_PID $WRK_PID $WEB_PID 2>/dev/null || true" EXIT
+            for i in $(seq 1 30); do
+              if curl -sf http://127.0.0.1:8100/health/ready >/dev/null && curl -sf http://127.0.0.1:3100/login >/dev/null; then
+                break
+              fi
+              sleep 1
+            done
+            pnpm exec playwright test
+          '

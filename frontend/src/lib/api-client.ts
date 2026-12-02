@@ -24,25 +24,40 @@ export interface ApiFetchOptions extends RequestInit {
   orgIdOverride?: string | null;
 }
 
-export async function apiFetch<T>(
-  path: string,
-  options: ApiFetchOptions = {},
-): Promise<T> {
-  const { orgIdOverride, headers: customHeaders, ...rest } = options;
+function buildHeaders(options: ApiFetchOptions): Headers {
+  const { orgIdOverride, headers: customHeaders, body } = options;
   const activeOrgId =
     orgIdOverride !== undefined
       ? orgIdOverride
       : useOrgStore.getState().activeOrgId;
 
   const headers = new Headers(customHeaders);
-  if (!headers.has("Content-Type") && rest.body) {
+  if (
+    !headers.has("Content-Type") &&
+    body &&
+    !(body instanceof FormData)
+  ) {
     headers.set("Content-Type", "application/json");
   }
-  // Required by CSRFSPAHeaderMiddleware on state-changing requests
   headers.set("X-Requested-With", "XMLHttpRequest");
   if (activeOrgId) {
     headers.set("X-Organization-Id", activeOrgId);
   }
+  return headers;
+}
+
+function extractFetchInit(options: ApiFetchOptions): RequestInit {
+  const rest: RequestInit = { ...options };
+  delete (rest as Partial<ApiFetchOptions>).orgIdOverride;
+  return rest;
+}
+
+export async function apiFetch<T>(
+  path: string,
+  options: ApiFetchOptions = {},
+): Promise<T> {
+  const rest = extractFetchInit(options);
+  const headers = buildHeaders(options);
 
   const res = await fetch(path, {
     ...rest,
@@ -70,4 +85,52 @@ export async function apiFetch<T>(
   }
 
   return (await res.json()) as T;
+}
+
+export async function apiStreamSSE(
+  path: string,
+  options: ApiFetchOptions,
+  onEvent: (event: string, data: Record<string, unknown>) => void,
+): Promise<void> {
+  const rest = extractFetchInit(options);
+  const headers = buildHeaders(options);
+
+  const res = await fetch(path, {
+    ...rest,
+    headers,
+    credentials: "include",
+  });
+
+  if (!res.ok || !res.body) {
+    throw new ApiError(res.status, "stream_error", "Failed to start SSE stream.");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
+    for (const block of blocks) {
+      let evName = "message";
+      let evData = "{}";
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) {
+          evName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          evData = line.slice(5).trim();
+        }
+      }
+      try {
+        onEvent(evName, JSON.parse(evData) as Record<string, unknown>);
+      } catch {
+        // skip malformed chunk
+      }
+    }
+  }
 }

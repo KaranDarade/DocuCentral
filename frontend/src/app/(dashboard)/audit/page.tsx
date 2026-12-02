@@ -3,7 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
-import type { AuditEventResponse } from "@/types/api";
+import type { AuditEventResponse, OrganizationResponse } from "@/types/api";
 import {
   Card,
   CardContent,
@@ -17,10 +17,19 @@ import { Badge } from "@/components/ui/badge";
 export default function AuditPage() {
   const activeOrgId = useOrgStore((s) => s.activeOrgId);
 
+  const orgQuery = useQuery({
+    queryKey: ["org", "current", activeOrgId],
+    queryFn: () =>
+      apiFetch<OrganizationResponse>("/api/v1/organizations/current"),
+    enabled: Boolean(activeOrgId),
+  });
+
+  const isAdmin = orgQuery.data?.role === "admin";
+
   const auditQuery = useQuery({
     queryKey: ["org", "audit", activeOrgId],
     queryFn: () => apiFetch<AuditEventResponse[]>("/api/v1/audit?limit=50"),
-    enabled: Boolean(activeOrgId),
+    enabled: Boolean(activeOrgId) && orgQuery.isSuccess && isAdmin,
   });
 
   if (!activeOrgId) {
@@ -29,10 +38,18 @@ export default function AuditPage() {
     );
   }
 
+  if (orgQuery.isSuccess && !isAdmin) {
+    return (
+      <Alert variant="warning">
+        Audit log access is restricted to organization administrators.
+      </Alert>
+    );
+  }
+
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-semibold text-slate-900">Audit Log</h1>
+        <h1 className="text-xl font-semibold text-[#111827]">Audit Log</h1>
         <p className="text-sm text-slate-600">
           Organization-scoped security and administration event history.
         </p>
@@ -46,7 +63,7 @@ export default function AuditPage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          {auditQuery.isLoading ? (
+          {orgQuery.isLoading || auditQuery.isLoading ? (
             <p className="text-sm text-slate-500">Loading audit events...</p>
           ) : auditQuery.isError ? (
             <Alert variant="error">
@@ -55,7 +72,9 @@ export default function AuditPage() {
                 : "Unable to load audit events."}
             </Alert>
           ) : (auditQuery.data?.length ?? 0) === 0 ? (
-            <p className="text-sm text-slate-500">No audit events recorded yet.</p>
+            <p className="text-sm text-slate-500">
+              No audit events recorded yet.
+            </p>
           ) : (
             <div className="divide-y divide-slate-100">
               {auditQuery.data!.map((ev) => (

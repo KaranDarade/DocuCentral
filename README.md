@@ -1,125 +1,43 @@
 # DocuCentral
 
-**Enterprise Document Intelligence & AI-Powered Workflow Automation Platform.**
+**Enterprise Document Intelligence & AI-Powered Workflow Automation Platform**
 
-DocuCentral is a B2B platform designed to help organizations upload business documents, extract structured information using AI, validate extracted data against business rules, search across document collections via permission-aware RAG with source citations, and route consequential decisions through human-in-the-loop review workflows.
+DocuCentral ingests multi-format enterprise documents, parses text and scanned images under bounded memory, classifies and extracts structured fields, enforces deterministic business-rule validation, routes low-confidence or discrepant items to a side-by-side Human-in-the-Loop (HITL) review workspace, indexes documents into a hybrid `pgvector` + PostgreSQL full-text RAG knowledge base with clickable page citations, automates workflows with HMAC-signed SSRF-guarded webhooks, and evaluates/calibrates AI accuracy via a reproducible 70/30 calibration-holdout harness.
 
----
+## Core Architecture
 
-## Implementation Status
+- **Backend:** FastAPI (`create_app` factory) + SQLAlchemy 2 Async + AsyncPG + PostgreSQL 18 (`pgvector`) + standalone PostgreSQL-backed background worker (`SKIP LOCKED`, leases, fencing tokens, upload-intent reconciler, bounded retention reaper).
+- **Database Security:** Four-role PostgreSQL model (`docucentral_migrator`, `docucentral_app`, `docucentral_worker`, `docucentral_queue_definer`), `FORCE ROW LEVEL SECURITY` across all 25 tenant-scoped tables, Argon2id sessions, HttpOnly cookies, and SPA CSRF enforcement.
+- **Parsing & OCR (Permissive Licenses Only):** `pypdf`, `pdfplumber`, `python-docx`, `openpyxl`, `python-pptx`, `Pillow`, `pypdfium2`, and lazy `rapidocr-onnxruntime` (MIT / Apache-2.0 / BSD; zero AGPL dependencies). Benchmarked at `158.94 MB` peak RSS on an 8 GB host (`docs/benchmarks/stage3-parsing-benchmark.json`).
+- **AI Providers:** Unified `AIProvider` interface supporting local Ollama (`qwen3:4b`, `nomic-embed-text:latest`), Google Gemini, OpenAI, and deterministic offline evaluation/testing.
+- **Frontend:** Next.js 15 App Router, React 19, TypeScript strict, Tailwind CSS v4, TanStack Query, Zustand, and Playwright E2E coverage across all platform workspaces (`/overview`, `/documents`, `/reviews`, `/chat`, `/workflows`, `/notifications`, `/ai-ops`, `/team`, `/audit`, `/settings`).
 
-- **Phase 1 (Foundation — Implemented on `feature/phase-1-foundation`):**
-  - FastAPI modular monolith with structured JSON logging, correlation IDs (`X-Request-ID`), security headers, SPA CSRF protection (`X-Requested-With`), and `/health` + `/health/ready`.
-  - Argon2id password hashing (`argon2-cffi`), SHA-256 hashed 256-bit server-side sessions (`7d` absolute / `24h` idle expiry), single-use password reset tokens (`ConsoleEmailProvider` in dev), and multi-organization RBAC (`admin`, `reviewer`, `viewer`).
-  - PostgreSQL 4-role security model (`docucentral_migrator`, `docucentral_app`, `docucentral_worker`, and non-login `docucentral_queue_definer`), `FORCE ROW LEVEL SECURITY` with `NULLIF(current_setting(...), '')::uuid`, and 4 `SECURITY DEFINER` queue/reconciler control-plane functions.
-  - PostgreSQL-backed job queue (`processing_jobs` + durable `job_idempotency_keys` + `upload_intents`) with `FOR UPDATE SKIP LOCKED`, leases, fencing tokens, exponential backoff, and reaper.
-  - Next.js App Router frontend (TypeScript strict mode, Tailwind CSS, TanStack Query, Zustand, React Hook Form + Zod) with authentication flows, organization switcher, overview, team management, audit log, and settings.
-  - Docker Compose (`pgvector/pgvector:pg18`, backend, frontend) and GitHub Actions CI.
-- **Phases 2–8 (Planned — Not Yet Implemented):**
-  - Document upload/preview & parser/OCR benchmarking (Phase 2), structured AI extraction & deterministic validation (Phase 3), split-screen human review (Phase 4), pgvector RAG & citations (Phase 5), workflow automation (Phase 6), AI evaluation/calibration ops (Phase 7), and production hardening (Phase 8).
+## Quick Start (Docker Compose)
 
----
+1. Copy `.env.example` to `.env` and adjust credentials if needed.
+2. Start PostgreSQL 18 (`pgvector`), API (`docucentral_migrator` auto-migration), Worker, and Frontend:
+   ```bash
+   docker compose up --build
+   ```
+3. Open `http://localhost:3000`.
 
-## Repository Structure
+## Local Development Commands
 
-```text
-DocuCentral/
-├── .github/workflows/ci.yml        # GitHub Actions CI (backend + frontend)
-├── backend/
-│   ├── alembic/                    # Async Alembic migrations (0001_phase1_foundation)
-│   ├── app/
-│   │   ├── audit/                  # Tenant-scoped audit event logging & API
-│   │   ├── auth/                   # Users, sessions, Argon2id, password reset
-│   │   ├── core/                   # Config, DB, RLS context, security, middleware, deps
-│   │   ├── organizations/          # Orgs, memberships, RBAC permissions
-│   │   ├── processing/             # Job queue, idempotency, upload_intents, worker, reaper
-│   │   └── main.py                 # FastAPI app factory
-│   ├── tests/                      # Pytest suite (auth, RBAC, RLS, roles, queue)
-│   ├── Dockerfile
-│   ├── Makefile
-│   └── pyproject.toml
-├── docker/init-roles.sh            # Initializes pgvector & runtime DB roles in Docker
-├── docs/adr/                       # Architecture Decision Records (001–007)
-├── frontend/
-│   ├── src/
-│   │   ├── app/(auth)/             # Login, register, forgot-password, reset-password
-│   │   ├── app/(dashboard)/        # Protected workspace (overview, team, audit, settings)
-│   │   ├── components/             # UI primitives & React Query provider
-│   │   ├── lib/                    # Typed API client & Zustand org store
-│   │   └── __tests__/              # Vitest unit/component tests
-│   ├── Dockerfile
-│   └── package.json
-├── docker-compose.yml
-├── .env.example
-└── .gitignore
-```
+### Backend (`backend/`)
+- Lint & format check: `uv run ruff check app tests benchmarks && uv run ruff format --check app tests benchmarks`
+- Type check: `uv run mypy app`
+- Migrations: `uv run alembic upgrade head`
+- Vulnerability scan: `uv run pip-audit`
+- Integration suite: `uv run pytest -v`
+- Host memory/latency benchmark: `uv run python -m benchmarks.benchmark_parsing`
 
----
+### Frontend (`frontend/`)
+- Lint, typecheck & unit tests: `pnpm lint && pnpm typecheck && pnpm test`
+- Production build: `pnpm build`
+- End-to-end tests: `pnpm exec playwright test`
 
-## Local Development Setup
-
-### Prerequisites
-- Python 3.12 (managed via `uv`)
-- Node.js 22+ and `pnpm` 10+
-- Docker Desktop (for PostgreSQL with `pgvector`)
-
-### 1. Environment Configuration
-Copy `.env.example` to `.env` (never commit `.env`):
-```bash
-cp .env.example .env
-```
-Key variables:
-- `DATABASE_URL` / `WORKER_DATABASE_URL` / `MIGRATOR_DATABASE_URL`: PostgreSQL DSNs for `docucentral_app`, `docucentral_worker`, and `postgres`/`docucentral_migrator`.
-- `SECRET_KEY`: Random string (min 16 chars; 64+ chars in production).
-- `SESSION_ABSOLUTE_EXPIRY_HOURS` (`168`), `SESSION_IDLE_EXPIRY_HOURS` (`24`), `SESSION_COOKIE_SECURE` (`false` locally, `true` under HTTPS).
-- `EMAIL_PROVIDER`: `console` in local dev (reset links are stored in the dev outbox, never logged).
-
-### 2. Docker Compose (Recommended Full Stack)
-```bash
-docker compose up --build
-```
-- PostgreSQL 18 + `pgvector`: `localhost:5432` (512 MB limit, persistent `pgdata` volume)
-- Backend API (runs `alembic upgrade head` before `uvicorn`): `http://localhost:8000`
-- Frontend: `http://localhost:3000`
-
-> **8 GB RAM Note:** Do not run Ollama or heavy document parsing/OCR workloads simultaneously with Docker + Next.js + IDE on an 8 GB machine.
-
-### 3. Manual Backend & Database Setup
-```bash
-cd backend
-uv sync
-uv run alembic upgrade head
-uv run uvicorn app.main:app --reload --port 8000
-# Optional standalone worker:
-uv run python -m app.processing.worker
-```
-
-### 4. Manual Frontend Setup
-```bash
-cd frontend
-pnpm install
-pnpm dev
-```
-
----
-
-## Testing & Quality Checks
-
-### Backend
-```bash
-cd backend
-uv run ruff check app tests
-uv run ruff format --check app tests
-uv run mypy app
-uv run pytest -v --tb=short
-```
-*(Integration tests require a running disposable PostgreSQL instance configured via `TEST_ADMIN_DATABASE_URL`, `TEST_APP_DATABASE_URL`, and `TEST_WORKER_DATABASE_URL`.)*
-
-### Frontend
-```bash
-cd frontend
-pnpm lint
-pnpm typecheck
-pnpm test
-pnpm build
-```
+## Documentation
+- Build Status Ledger: [MASTER_BUILD_STATUS.md](docs/implementation/MASTER_BUILD_STATUS.md)
+- Production Runbook: [PRODUCTION_CHECKLIST.md](docs/deployment/PRODUCTION_CHECKLIST.md)
+- Stage 3 Host Benchmark: [stage3-parsing-benchmark.json](docs/benchmarks/stage3-parsing-benchmark.json)
+- Architecture Decision Records: `docs/adr/`

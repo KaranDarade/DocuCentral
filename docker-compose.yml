@@ -38,12 +38,18 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:3000"]}
       DATABASE_URL: postgresql+asyncpg://docucentral_app:${APP_DB_PASSWORD:-dev_app_pw}@db:5432/${POSTGRES_DB:-docucentral}
       WORKER_DATABASE_URL: postgresql+asyncpg://docucentral_worker:${WORKER_DB_PASSWORD:-dev_worker_pw}@db:5432/${POSTGRES_DB:-docucentral}
-      MIGRATOR_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-dev_postgres_pw}@db:5432/${POSTGRES_DB:-docucentral}
+      MIGRATOR_DATABASE_URL: postgresql+asyncpg://docucentral_migrator:${MIGRATOR_DB_PASSWORD:-dev_migrator_pw}@db:5432/${POSTGRES_DB:-docucentral}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      LOCAL_STORAGE_DIR: /app/data/storage
+      AI_PROVIDER: ${AI_PROVIDER:-deterministic}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    volumes:
+      - docucentral_storage:/app/data/storage
     ports:
       - "8000:8000"
     command: >
-      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+      sh -c "alembic upgrade head && uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
       interval: 10s
@@ -53,6 +59,31 @@ services:
       resources:
         limits:
           memory: 512M
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      SECRET_KEY: ${SECRET_KEY:-local-dev-secret-key-change-before-production-use}
+      DATABASE_URL: postgresql+asyncpg://docucentral_app:${APP_DB_PASSWORD:-dev_app_pw}@db:5432/${POSTGRES_DB:-docucentral}
+      WORKER_DATABASE_URL: postgresql+asyncpg://docucentral_worker:${WORKER_DB_PASSWORD:-dev_worker_pw}@db:5432/${POSTGRES_DB:-docucentral}
+      WORKER_MAX_CONCURRENT_JOBS: ${WORKER_MAX_CONCURRENT_JOBS:-2}
+      LOCAL_STORAGE_DIR: /app/data/storage
+      AI_PROVIDER: ${AI_PROVIDER:-deterministic}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    volumes:
+      - docucentral_storage:/app/data/storage
+    command: ["python", "-m", "app.processing.worker"]
+    deploy:
+      resources:
+        limits:
+          memory: 768M
 
   frontend:
     build:
@@ -75,3 +106,4 @@ services:
 
 volumes:
   pgdata:
+  docucentral_storage:

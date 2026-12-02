@@ -1,0 +1,511 @@
+"""Lightweight async HTTP AI providers for structured JSON, streaming chat, and embeddings."""
+
+import hashlib
+import json
+import math
+import re
+import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import httpx
+
+from app.core.config import Settings
+
+
+class AIProviderError(RuntimeError):
+    """Raised when an upstream LLM or embedding provider fails."""
+
+
+@dataclass(frozen=True)
+class AIGenerationResult:
+    data: dict[str, Any]
+    raw_text: str
+    provider: str
+    model: str
+    prompt_tokens: int
+    completion_tokens: int
+    latency_ms: int
+
+
+class AIProvider(Protocol):
+    provider_name: str
+    model_name: str
+
+    async def generate_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+    ) -> AIGenerationResult: ...
+
+    def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> AsyncIterator[str]: ...
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]: ...
+
+
+def _deterministic_embed(text: str, dim: int = 768) -> list[float]:
+    """Produce normalized deterministic hashed bag-of-trigrams embedding for offline/CI runs."""
+    vec = [0.0] * dim
+    normalized = re.sub(r"\s+", " ", text.lower()).strip()
+    if not normalized:
+        return vec
+    tokens = re.findall(r"[a-z0-9]+", normalized)
+    features = tokens + [normalized[i : i + 3] for i in range(max(0, len(normalized) - 2))]
+    for feat in features:
+        digest = hashlib.blake2b(feat.encode("utf-8"), digest_size=8).digest()
+        idx = int.from_bytes(digest[:4], "little") % dim
+        sign = 1.0 if (digest[4] & 1) == 0 else -1.0
+        vec[idx] += sign
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [round(v / norm, 6) for v in vec]
+
+
+def _extract_json_block(raw: str) -> dict[str, Any]:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.DOTALL).strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+    return {}
+
+
+class DeterministicAIProvider:
+    """Zero-network deterministic provider used by default in tests and offline dev."""
+
+    provider_name = "deterministic"
+
+    def __init__(
+        self, *, model_name: str = "docucentral-deterministic-v1", embed_dim: int = 768
+    ) -> None:
+        self.model_name = model_name
+        self.embed_dim = embed_dim
+
+    @staticmethod
+    def _heuristic_classify(text: str) -> dict[str, Any]:
+        low = text.lower()
+        if any(k in low for k in ("invoice", "subtotal", "tax", "amount due", "bill to")):
+            slug, conf = "invoice", 0.94
+        elif any(k in low for k in ("agreement", "clause", "governing law", "hereby agree")):
+            slug, conf = "contract", 0.91
+        elif any(k in low for k in ("receipt", "merchant", "paid card", "pos")):
+            slug, conf = "receipt", 0.89
+        else:
+            slug, conf = "general_document", 0.72
+        return {
+            "document_type_slug": slug,
+            "confidence": conf,
+            "rationale": f"Deterministic lexical classification matched '{slug}'.",
+        }
+
+    @staticmethod
+    def _heuristic_extract(text: str) -> dict[str, Any]:
+        fields: list[dict[str, Any]] = []
+
+        inv_match = re.search(
+            r"(?:invoice\s*(?:no\.?|number|#)?[:\s]+)([A-Z0-9-]{3,32})", text, re.IGNORECASE
+        )
+        if inv_match:
+            fields.append(
+                {
+                    "field_key": "invoice_number",
+                    "value": inv_match.group(1).strip(),
+                    "confidence": 0.93,
+                    "source_quote": inv_match.group(0).strip()[:160],
+                }
+            )
+
+        vendor_match = re.search(
+            r"(?:vendor|from|merchant)[:\s]+([^\n|]{2,80})", text, re.IGNORECASE
+        )
+        if vendor_match:
+            fields.append(
+                {
+                    "field_key": "vendor_name",
+                    "value": vendor_match.group(1).strip(),
+                    "confidence": 0.90,
+                    "source_quote": vendor_match.group(0).strip()[:160],
+                }
+            )
+
+        date_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
+        if date_match:
+            fields.append(
+                {
+                    "field_key": "invoice_date",
+                    "value": date_match.group(1),
+                    "confidence": 0.92,
+                    "source_quote": date_match.group(0),
+                }
+            )
+
+        for key, pat in (
+            ("subtotal", r"\bsubtotal[:\s]*\$?\s*([0-9]+(?:\.[0-9]{1,2})?)"),
+            ("tax_amount", r"\btax(?:\s*amount)?[:\s]*\$?\s*([0-9]+(?:\.[0-9]{1,2})?)"),
+            (
+                "total_amount",
+                r"\b(?:total(?:\s*amount)?|amount\s*due)[:\s]*\$?\s*([0-9]+(?:\.[0-9]{1,2})?)",
+            ),
+        ):
+            m = re.search(pat, text, re.IGNORECASE)
+            if m:
+                fields.append(
+                    {
+                        "field_key": key,
+                        "value": m.group(1),
+                        "confidence": 0.91 if key != "total_amount" else 0.94,
+                        "source_quote": m.group(0).strip()[:160],
+                    }
+                )
+
+        if not fields and text.strip():
+            fields.append(
+                {
+                    "field_key": "summary",
+                    "value": " ".join(text.strip().split())[:240],
+                    "confidence": 0.70,
+                    "source_quote": text.strip()[:160],
+                }
+            )
+        return {"fields": fields}
+
+    async def generate_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+    ) -> AIGenerationResult:
+        _ = json_schema
+        t0 = time.perf_counter()
+        low_sys = system_prompt.lower()
+        if "classify" in low_sys:
+            data = self._heuristic_classify(user_prompt)
+        elif "extract" in low_sys:
+            data = self._heuristic_extract(user_prompt)
+        else:
+            data = {"answer": user_prompt[:300]}
+        raw = json.dumps(data)
+        return AIGenerationResult(
+            data=data,
+            raw_text=raw,
+            provider=self.provider_name,
+            model=self.model_name,
+            prompt_tokens=max(1, len(user_prompt) // 4),
+            completion_tokens=max(1, len(raw) // 4),
+            latency_ms=max(1, int((time.perf_counter() - t0) * 1000)),
+        )
+
+    async def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> AsyncIterator[str]:
+        _ = system_prompt
+        # Synthesize grounded summary referencing citation tags when present in user prompt
+        cites = re.findall(r"\[C(\d+)\]\s*([^\n]+)", user_prompt)
+        if cites:
+            first_idx, first_snippet = cites[0]
+            answer = (
+                f"Based on the indexed document sources [{first_idx}], "
+                f"{first_snippet[:180].strip()}."
+            )
+        else:
+            answer = "No matching indexed passages were found for this question in the workspace."
+        for token in answer.split(" "):
+            yield token + " "
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        return [_deterministic_embed(t, self.embed_dim) for t in texts]
+
+
+class OllamaAIProvider:
+    """Local Ollama REST client using qwen3 / nomic-embed-text."""
+
+    provider_name = "ollama"
+
+    def __init__(self, *, base_url: str, chat_model: str, embed_model: str) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model_name = chat_model
+        self.embed_model = embed_model
+
+    async def generate_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+    ) -> AIGenerationResult:
+        t0 = time.perf_counter()
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            "stream": False,
+            "format": json_schema if json_schema is not None else "json",
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "options": {"temperature": 0.1},
+        }
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            resp = await client.post(f"{self.base_url}/api/chat", json=payload)
+            if resp.status_code >= 400:
+                raise AIProviderError(f"Ollama error {resp.status_code}: {resp.text[:300]}")
+            body = resp.json()
+        raw_text = str(body.get("message", {}).get("content", ""))
+        return AIGenerationResult(
+            data=_extract_json_block(raw_text),
+            raw_text=raw_text,
+            provider=self.provider_name,
+            model=self.model_name,
+            prompt_tokens=int(body.get("prompt_eval_count", 0)),
+            completion_tokens=int(body.get("eval_count", 0)),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    async def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> AsyncIterator[str]:
+        payload = {
+            "model": self.model_name,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "options": {"temperature": 0.2},
+        }
+        async with (
+            httpx.AsyncClient(timeout=120.0) as client,
+            client.stream("POST", f"{self.base_url}/api/chat", json=payload) as resp,
+        ):
+            if resp.status_code >= 400:
+                raise AIProviderError(f"Ollama stream error {resp.status_code}")
+            async for line in resp.aiter_lines():
+                if not line:
+                    continue
+                data = json.loads(line)
+                delta = data.get("message", {}).get("content")
+                if delta:
+                    yield str(delta)
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/api/embed",
+                json={"model": self.embed_model, "input": texts},
+            )
+            if resp.status_code >= 400:
+                raise AIProviderError(f"Ollama embed error {resp.status_code}: {resp.text[:300]}")
+            data = resp.json()
+        return [[float(x) for x in vec] for vec in data["embeddings"]]
+
+
+class GeminiAIProvider:
+    """Google Gemini API REST adapter."""
+
+    provider_name = "gemini"
+
+    def __init__(self, *, api_key: str, chat_model: str, embed_dim: int = 768) -> None:
+        self.api_key = api_key
+        self.model_name = chat_model
+        self.embed_dim = embed_dim
+
+    async def generate_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+    ) -> AIGenerationResult:
+        _ = json_schema
+        t0 = time.perf_counter()
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model_name}:generateContent"
+        )
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
+        }
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(url, params={"key": self.api_key}, json=payload)
+            if resp.status_code >= 400:
+                raise AIProviderError(f"Gemini error {resp.status_code}: {resp.text[:300]}")
+            body = resp.json()
+        candidates = body.get("candidates") or []
+        raw_text = ""
+        if candidates:
+            parts = candidates[0].get("content", {}).get("parts", [])
+            raw_text = "".join(str(p.get("text", "")) for p in parts)
+        usage = body.get("usageMetadata", {})
+        return AIGenerationResult(
+            data=_extract_json_block(raw_text),
+            raw_text=raw_text,
+            provider=self.provider_name,
+            model=self.model_name,
+            prompt_tokens=int(usage.get("promptTokenCount", 0)),
+            completion_tokens=int(usage.get("candidatesTokenCount", 0)),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    async def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> AsyncIterator[str]:
+        res = await self.generate_json(
+            system_prompt=system_prompt + "\nReturn JSON with a single string field 'answer'.",
+            user_prompt=user_prompt,
+        )
+        answer = str(res.data.get("answer") or res.raw_text)
+        for chunk in answer.split(" "):
+            yield chunk + " "
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        url = "https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent"
+        out: list[list[float]] = []
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            for t in texts:
+                resp = await client.post(
+                    url,
+                    params={"key": self.api_key},
+                    json={
+                        "content": {"parts": [{"text": t}]},
+                        "outputDimensionality": self.embed_dim,
+                    },
+                )
+                if resp.status_code >= 400:
+                    raise AIProviderError(f"Gemini embed error {resp.status_code}")
+                out.append([float(v) for v in resp.json()["embedding"]["values"]])
+        return out
+
+
+class OpenAIProvider:
+    """OpenAI REST adapter."""
+
+    provider_name = "openai"
+
+    def __init__(self, *, api_key: str, chat_model: str) -> None:
+        self.api_key = api_key
+        self.model_name = chat_model
+
+    async def generate_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+    ) -> AIGenerationResult:
+        _ = json_schema
+        t0 = time.perf_counter()
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model_name,
+                    "temperature": 0.1,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                },
+            )
+            if resp.status_code >= 400:
+                raise AIProviderError(f"OpenAI error {resp.status_code}: {resp.text[:300]}")
+            body = resp.json()
+        raw_text = str(body["choices"][0]["message"]["content"])
+        usage = body.get("usage", {})
+        return AIGenerationResult(
+            data=_extract_json_block(raw_text),
+            raw_text=raw_text,
+            provider=self.provider_name,
+            model=self.model_name,
+            prompt_tokens=int(usage.get("prompt_tokens", 0)),
+            completion_tokens=int(usage.get("completion_tokens", 0)),
+            latency_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    async def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> AsyncIterator[str]:
+        res = await self.generate_json(
+            system_prompt=system_prompt + "\nReturn JSON with a single string field 'answer'.",
+            user_prompt=user_prompt,
+        )
+        answer = str(res.data.get("answer") or res.raw_text)
+        for chunk in answer.split(" "):
+            yield chunk + " "
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                "https://api.openai.com/v1/embeddings",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={"model": "text-embedding-3-small", "input": texts, "dimensions": 768},
+            )
+            if resp.status_code >= 400:
+                raise AIProviderError(f"OpenAI embed error {resp.status_code}")
+            data = resp.json()["data"]
+        return [[float(v) for v in item["embedding"]] for item in data]
+
+
+def get_ai_provider(settings: Settings) -> AIProvider:
+    """Return configured AIProvider from Settings (defaulting to deterministic fallback)."""
+    kind = settings.ai_provider.lower()
+    if kind == "ollama":
+        return OllamaAIProvider(
+            base_url=settings.ollama_base_url,
+            chat_model=settings.ollama_chat_model,
+            embed_model=settings.ollama_embed_model,
+        )
+    if kind == "gemini" and settings.gemini_api_key:
+        return GeminiAIProvider(
+            api_key=settings.gemini_api_key,
+            chat_model=settings.gemini_chat_model,
+            embed_dim=settings.rag_embedding_dim,
+        )
+    if kind == "openai" and settings.openai_api_key:
+        return OpenAIProvider(
+            api_key=settings.openai_api_key,
+            chat_model=settings.openai_chat_model,
+        )
+    return DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)

@@ -22,14 +22,41 @@ describe("SettingsPage", () => {
     const user = userEvent.setup();
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            error: { code: "internal_error", message: "Revocation failed." },
-          }),
-          { status: 500, headers: { "Content-Type": "application/json" } },
-        ),
-      ),
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/api/v1/auth/logout-all")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: { code: "internal_error", message: "Revocation failed." },
+              }),
+              { status: 500, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("/api/v1/auth/sessions")) {
+          return Promise.resolve(
+            new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              user: {
+                id: "u1",
+                email: "priya@acme.com",
+                full_name: "Priya Sharma",
+                is_active: true,
+                created_at: "2026-11-30T00:00:00Z",
+              },
+              active_organization_id: null,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }),
     );
 
     const qc = new QueryClient({

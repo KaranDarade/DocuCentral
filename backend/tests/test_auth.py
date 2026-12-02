@@ -6,7 +6,7 @@ from httpx import AsyncClient
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.auth.email import get_email_provider
+from app.auth.email import get_dev_outbox
 from app.auth.models import Session, User
 
 
@@ -114,7 +114,7 @@ async def test_password_reset_single_use_and_session_revocation(
         json={"email": "nobody@example.com"},
     )
     assert unknown.status_code == 200
-    assert len(get_email_provider().outbox) == 0
+    assert len(get_dev_outbox()) == 0
 
     # Valid email dispatches reset URL to console outbox
     req = await client.post(
@@ -122,8 +122,8 @@ async def test_password_reset_single_use_and_session_revocation(
         json={"email": "reset@example.com"},
     )
     assert req.status_code == 200
-    assert len(get_email_provider().outbox) == 1
-    token = get_email_provider().outbox[0].reset_url.split("token=")[1]
+    assert len(get_dev_outbox()) == 1
+    token = get_dev_outbox()[0].reset_url.split("token=")[1]
 
     # Confirm reset updates password and revokes existing session
     conf = await client.post(

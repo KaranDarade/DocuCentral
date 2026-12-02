@@ -100,11 +100,13 @@ async def test_role_catalog_and_function_ownership(
         assert list(fns) == [
             "claim_expired_upload_intents",
             "claim_next_jobs",
+            "cleanup_expired_auth_and_queue_data",
             "reap_expired_jobs",
             "reap_stuck_upload_intents",
+            "resolve_organization_invite",
         ]
 
-        # 5. FORCE ROW LEVEL SECURITY enabled on all Phase 1 tenant tables
+        # 5. FORCE ROW LEVEL SECURITY enabled on all tenant tables
         forced = (
             (
                 await db.execute(
@@ -115,7 +117,14 @@ async def test_role_catalog_and_function_ownership(
                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
                     WHERE n.nspname = 'public'
                       AND c.relname IN (
-                        'audit_events', 'job_idempotency_keys', 'processing_jobs', 'upload_intents'
+                        'ai_runs', 'audit_events', 'conversation_messages', 'conversations',
+                        'document_chunks', 'document_pages', 'document_types',
+                        'document_versions', 'documents', 'eval_datasets', 'eval_examples',
+                        'eval_runs', 'extracted_fields', 'job_idempotency_keys',
+                        'notification_preferences', 'notifications', 'organization_invites',
+                        'processing_jobs', 'review_decisions', 'review_tasks',
+                        'upload_intents', 'validation_results', 'webhook_deliveries',
+                        'workflow_executions', 'workflow_rules'
                       )
                     """
                     )
@@ -124,7 +133,7 @@ async def test_role_catalog_and_function_ownership(
             .mappings()
             .all()
         )
-        assert len(forced) == 4
+        assert len(forced) == 25
         for tbl in forced:
             assert tbl["relrowsecurity"] is True
             assert tbl["relforcerowsecurity"] is True
@@ -143,10 +152,14 @@ async def test_runtime_role_escalation_rejected_with_42501() -> None:
             "SELECT public.reap_expired_jobs()",
             "SELECT * FROM public.claim_expired_upload_intents('x', 1, 60)",
             "SELECT public.reap_stuck_upload_intents()",
+            "SELECT public.cleanup_expired_auth_and_queue_data(10)",
         ):
-            with pytest.raises(asyncpg.InsufficientPrivilegeError) as exc_info:
+            try:
                 await app_conn.execute(stmt)
-            assert exc_info.value.sqlstate == "42501"
+            except asyncpg.InsufficientPrivilegeError as exc:
+                assert exc.sqlstate == "42501"
+            else:
+                pytest.fail(f"Expected 42501 for docucentral_app executing: {stmt}")
 
         for stmt in (
             "SET ROLE docucentral_queue_definer",
@@ -157,6 +170,7 @@ async def test_runtime_role_escalation_rejected_with_42501() -> None:
             "ALTER FUNCTION public.claim_expired_upload_intents(TEXT, INT, INT) "
             "OWNER TO docucentral_worker",
             "SELECT count(*) FROM public.users",
+            "SELECT * FROM public.resolve_organization_invite('deadbeef')",
         ):
             with pytest.raises(asyncpg.InsufficientPrivilegeError) as exc_info:
                 await worker_conn.execute(stmt)

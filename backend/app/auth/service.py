@@ -26,7 +26,7 @@ class AuthService:
 
     def __init__(self, settings: Settings, email_provider: EmailProvider | None = None) -> None:
         self.settings = settings
-        self.email_provider = email_provider or get_email_provider()
+        self.email_provider = email_provider or get_email_provider(settings)
 
     def _compute_expiries(self, now: datetime) -> tuple[datetime, datetime]:
         absolute_exp = now + timedelta(hours=self.settings.session_absolute_expiry_hours)
@@ -213,3 +213,51 @@ class AuthService:
 
         user.password_hash = hash_password(new_password)
         await AuthRepository.delete_all_user_sessions(db, user.id)
+
+    async def update_profile(self, db: AsyncSession, *, user: User, full_name: str) -> User:
+        user.full_name = full_name.strip()
+        await db.flush()
+        return user
+
+    async def change_password(
+        self,
+        db: AsyncSession,
+        *,
+        user: User,
+        current_session: Session,
+        current_password: str,
+        new_password: str,
+        ip_address: str | None = None,
+        user_agent: str | None = None,
+    ) -> tuple[Session, str]:
+        """Verify current password, rotate password & current session, revoke other sessions."""
+        if not verify_password(current_password, user.password_hash):
+            raise AuthenticationError("Current password is incorrect.")
+
+        user.password_hash = hash_password(new_password)
+        await AuthRepository.delete_all_user_sessions(db, user.id)
+
+        raw_token = generate_token(32)
+        now = datetime.now(UTC)
+        idle_exp, abs_exp = self._compute_expiries(now)
+        new_session = await AuthRepository.create_session(
+            db,
+            user_id=user.id,
+            token_hash=hash_token(raw_token),
+            active_organization_id=current_session.active_organization_id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            idle_expires_at=idle_exp,
+            absolute_expires_at=abs_exp,
+        )
+        return new_session, raw_token
+
+    async def list_sessions(self, db: AsyncSession, *, user_id: UUID) -> list[Session]:
+        return await AuthRepository.list_active_user_sessions(db, user_id, now=datetime.now(UTC))
+
+    async def revoke_session(self, db: AsyncSession, *, user_id: UUID, session_id: UUID) -> None:
+        deleted = await AuthRepository.delete_user_session_by_id(
+            db, user_id=user_id, session_id=session_id
+        )
+        if deleted == 0:
+            raise NotFoundError("Session not found.")

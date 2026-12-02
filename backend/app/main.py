@@ -19,8 +19,15 @@ from app.core.middleware import (
     RequestIDAndLoggingMiddleware,
     SecurityHeadersMiddleware,
 )
+from app.documents.router import router as documents_router
+from app.eval.router import router as eval_router
+from app.extraction.router import router as extraction_router
+from app.notifications.router import router as notifications_router
 from app.organizations.router import router as organizations_router
 from app.processing.router import router as processing_router
+from app.rag.router import router as rag_router
+from app.reviews.router import router as reviews_router
+from app.workflows.router import router as workflows_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -44,6 +51,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     register_exception_handlers(app)
+    if settings is not None:
+        app.dependency_overrides[get_settings] = lambda: cfg
 
     # Middleware order: outermost runs first
     app.add_middleware(CSRFSPAHeaderMiddleware)
@@ -81,10 +90,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api_v1.include_router(auth_router)
     api_v1.include_router(organizations_router)
     api_v1.include_router(audit_router)
+    api_v1.include_router(documents_router)
+    api_v1.include_router(extraction_router)
+    api_v1.include_router(reviews_router)
+    api_v1.include_router(rag_router)
+    api_v1.include_router(workflows_router)
+    api_v1.include_router(notifications_router)
+    api_v1.include_router(eval_router)
     api_v1.include_router(processing_router)
     app.include_router(api_v1)
 
     return app
-
-
-app = create_app()

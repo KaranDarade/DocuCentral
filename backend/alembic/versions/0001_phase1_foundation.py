@@ -56,7 +56,8 @@ def upgrade() -> None:
             END IF;
         END $$;
         """,
-        "REVOKE CREATE ON SCHEMA public FROM docucentral_app, docucentral_worker, docucentral_queue_definer;",
+        "REVOKE CREATE ON SCHEMA public FROM docucentral_app, docucentral_worker;",
+        "GRANT CREATE ON SCHEMA public TO docucentral_queue_definer;",
         "GRANT USAGE ON SCHEMA public TO docucentral_migrator, docucentral_app, docucentral_worker, docucentral_queue_definer;",
         "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;",
     )
@@ -589,6 +590,8 @@ def upgrade() -> None:
         "ALTER FUNCTION public.reap_expired_jobs() OWNER TO docucentral_queue_definer;",
         "ALTER FUNCTION public.claim_expired_upload_intents(TEXT, INT, INT) OWNER TO docucentral_queue_definer;",
         "ALTER FUNCTION public.reap_stuck_upload_intents() OWNER TO docucentral_queue_definer;",
+        "REVOKE CREATE ON SCHEMA public FROM docucentral_queue_definer;",
+        "SET LOCAL ROLE docucentral_queue_definer;",
         "REVOKE ALL ON FUNCTION public.claim_next_jobs(TEXT, INT, INT) FROM PUBLIC, docucentral_app;",
         "REVOKE ALL ON FUNCTION public.reap_expired_jobs() FROM PUBLIC, docucentral_app;",
         "REVOKE ALL ON FUNCTION public.claim_expired_upload_intents(TEXT, INT, INT) FROM PUBLIC, docucentral_app;",
@@ -597,15 +600,18 @@ def upgrade() -> None:
         "GRANT EXECUTE ON FUNCTION public.reap_expired_jobs() TO docucentral_worker;",
         "GRANT EXECUTE ON FUNCTION public.claim_expired_upload_intents(TEXT, INT, INT) TO docucentral_worker;",
         "GRANT EXECUTE ON FUNCTION public.reap_stuck_upload_intents() TO docucentral_worker;",
+        "RESET ROLE;",
     )
 
 
 def downgrade() -> None:
     _exec(
+        "SET LOCAL ROLE docucentral_queue_definer;",
         "DROP FUNCTION IF EXISTS public.reap_stuck_upload_intents();",
         "DROP FUNCTION IF EXISTS public.claim_expired_upload_intents(TEXT, INT, INT);",
         "DROP FUNCTION IF EXISTS public.reap_expired_jobs();",
         "DROP FUNCTION IF EXISTS public.claim_next_jobs(TEXT, INT, INT);",
+        "RESET ROLE;",
     )
     op.drop_table("upload_intents")
     op.drop_table("processing_jobs")

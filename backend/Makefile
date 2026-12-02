@@ -1,7 +1,7 @@
 .PHONY: dev worker lint format typecheck test migrate
 
 dev:
-	uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+	uv run uvicorn app.main:create_app --factory --reload --host 0.0.0.0 --port 8000
 
 worker:
 	uv run python -m app.processing.worker

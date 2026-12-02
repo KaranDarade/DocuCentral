@@ -1,0 +1,139 @@
+"""Worker handler executing index_document jobs to populate chunk embeddings."""
+
+import uuid
+
+import structlog
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.ai.providers import AIProvider
+from app.core.database import set_tenant_context
+from app.documents.models import Document, DocumentPage
+from app.processing.worker import ClaimedJob, NonRetryableJobError
+from app.rag.chunking import chunk_document_pages
+
+logger = structlog.get_logger("docucentral.worker.rag")
+
+
+def _vector_literal(vec: list[float]) -> str:
+    return "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
+
+
+async def has_pgvector_extension(session: AsyncSession) -> bool:
+    res = await session.execute(
+        text("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')")
+    )
+    return bool(res.scalar_one())
+
+
+async def handle_index_document(
+    job: ClaimedJob,
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    ai_provider: AIProvider,
+) -> None:
+    """Chunk parsed pages, embed batches, and insert searchable vectors under RLS."""
+    async with session_factory() as db:
+        await set_tenant_context(db, job.organization_id)
+        doc = (
+            await db.execute(
+                select(Document).where(
+                    Document.id == job.document_id,
+                    Document.organization_id == job.organization_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if doc is None:
+            raise NonRetryableJobError("Target document missing for indexing.")
+
+        pages = list(
+            (
+                await db.execute(
+                    select(DocumentPage)
+                    .where(
+                        DocumentPage.document_id == doc.id,
+                        DocumentPage.organization_id == job.organization_id,
+                        DocumentPage.version_number == job.document_ver,
+                    )
+                    .order_by(DocumentPage.page_number.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        pgvec = await has_pgvector_extension(db)
+        await db.commit()
+
+    chunks = chunk_document_pages(pages)
+    if not chunks:
+        return
+
+    embeddings = await ai_provider.embed_texts([c.content for c in chunks])
+
+    async with session_factory() as db:
+        await set_tenant_context(db, job.organization_id)
+        await db.execute(
+            text(
+                "DELETE FROM public.document_chunks "
+                "WHERE organization_id = :org_id AND document_id = :doc_id "
+                "AND version_number = :ver"
+            ),
+            {"org_id": job.organization_id, "doc_id": job.document_id, "ver": job.document_ver},
+        )
+
+        for chunk, vec in zip(chunks, embeddings, strict=True):
+            chunk_id = uuid.uuid4()
+            if pgvec:
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO public.document_chunks
+                        (id, organization_id, document_id, version_number, page_number,
+                         chunk_index, content, token_count, embedding, metadata_json)
+                        VALUES (:id, :org_id, :doc_id, :ver, :pg, :idx, :content, :tok,
+                                CAST(:vec AS vector), '{}'::jsonb)
+                        """
+                    ),
+                    {
+                        "id": chunk_id,
+                        "org_id": job.organization_id,
+                        "doc_id": job.document_id,
+                        "ver": job.document_ver,
+                        "pg": chunk.page_number,
+                        "idx": chunk.chunk_index,
+                        "content": chunk.content,
+                        "tok": chunk.token_count,
+                        "vec": _vector_literal(vec),
+                    },
+                )
+            else:
+                await db.execute(
+                    text(
+                        """
+                        INSERT INTO public.document_chunks
+                        (id, organization_id, document_id, version_number, page_number,
+                         chunk_index, content, token_count, embedding_arr, metadata_json)
+                        VALUES (:id, :org_id, :doc_id, :ver, :pg, :idx, :content, :tok,
+                                :vec, '{}'::jsonb)
+                        """
+                    ),
+                    {
+                        "id": chunk_id,
+                        "org_id": job.organization_id,
+                        "doc_id": job.document_id,
+                        "ver": job.document_ver,
+                        "pg": chunk.page_number,
+                        "idx": chunk.chunk_index,
+                        "content": chunk.content,
+                        "tok": chunk.token_count,
+                        "vec": vec,
+                    },
+                )
+        await db.commit()
+
+    logger.info(
+        "document_indexed_for_rag",
+        document_id=str(job.document_id),
+        chunk_count=len(chunks),
+        pgvector=pgvec,
+    )

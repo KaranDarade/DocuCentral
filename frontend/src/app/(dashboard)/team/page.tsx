@@ -5,6 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
 import type {
+  InviteResponse,
   MemberResponse,
   OrganizationResponse,
   OrgRole,
@@ -28,6 +29,8 @@ export default function TeamPage() {
 
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<OrgRole>("reviewer");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<OrgRole>("reviewer");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -38,14 +41,59 @@ export default function TeamPage() {
     enabled: Boolean(activeOrgId),
   });
 
+  const isAdmin = orgQuery.data?.role === "admin";
+
   const membersQuery = useQuery({
     queryKey: ["org", "members", activeOrgId],
     queryFn: () =>
       apiFetch<MemberResponse[]>("/api/v1/organizations/current/members"),
-    enabled: Boolean(activeOrgId),
+    enabled: Boolean(activeOrgId) && orgQuery.isSuccess,
   });
 
-  const isAdmin = orgQuery.data?.role === "admin";
+  const invitesQuery = useQuery({
+    queryKey: ["org", "invites", activeOrgId],
+    queryFn: () =>
+      apiFetch<InviteResponse[]>("/api/v1/organizations/current/invites"),
+    enabled: Boolean(activeOrgId) && orgQuery.isSuccess && isAdmin,
+  });
+
+  async function handleSendInvite(e: React.FormEvent) {
+    e.preventDefault();
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await apiFetch<InviteResponse>("/api/v1/organizations/current/invites", {
+        method: "POST",
+        body: JSON.stringify({ email: inviteEmail, role: inviteRole }),
+      });
+      setInviteEmail("");
+      setSuccessMsg("Invitation created and dispatched.");
+      await queryClient.invalidateQueries({
+        queryKey: ["org", "invites", activeOrgId],
+      });
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiError ? err.message : "Failed to send invitation.",
+      );
+    }
+  }
+
+  async function handleRevokeInvite(inviteId: string) {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await apiFetch(`/api/v1/organizations/current/invites/${inviteId}`, {
+        method: "DELETE",
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["org", "invites", activeOrgId],
+      });
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiError ? err.message : "Failed to revoke invitation.",
+      );
+    }
+  }
 
   async function handleAddMember(e: React.FormEvent) {
     e.preventDefault();
@@ -111,9 +159,9 @@ export default function TeamPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-semibold text-slate-900">Team Members</h1>
+        <h1 className="text-xl font-semibold text-[#111827]">Team Members</h1>
         <p className="text-sm text-slate-600">
-          Manage organization membership and role-based access control.
+          Manage organization membership, email invitations, and RBAC roles.
         </p>
       </div>
 
@@ -121,44 +169,144 @@ export default function TeamPage() {
       {successMsg && <Alert variant="success">{successMsg}</Alert>}
 
       {isAdmin && (
+        <div className="grid gap-6 lg:grid-cols-2">
+          <Card>
+            <CardHeader>
+              <CardTitle>Send Email Invitation</CardTitle>
+              <CardDescription>
+                Invite a colleague via time-limited email token.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <form
+                onSubmit={handleSendInvite}
+                className="flex flex-wrap items-end gap-3"
+              >
+                <div className="min-w-[200px] flex-1 space-y-1.5">
+                  <Label htmlFor="send-invite-email">Invitee Email</Label>
+                  <Input
+                    id="send-invite-email"
+                    type="email"
+                    required
+                    placeholder="reviewer@company.com"
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="send-invite-role">Role</Label>
+                  <select
+                    id="send-invite-role"
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as OrgRole)}
+                    className="h-10 rounded-md border border-slate-300 bg-white px-3 text-sm"
+                  >
+                    <option value="admin">Admin</option>
+                    <option value="reviewer">Reviewer</option>
+                    <option value="viewer">Viewer</option>
+                  </select>
+                </div>
+                <Button type="submit">Send Invite</Button>
+              </form>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle>Add Existing User</CardTitle>
+              <CardDescription>
+                Directly add a registered DocuCentral user to this organization.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <form
+                onSubmit={handleAddMember}
+                className="flex flex-wrap items-end gap-3"
+              >
+                <div className="min-w-[200px] flex-1 space-y-1.5">
+                  <Label htmlFor="invite-email">User Email</Label>
+                  <Input
+                    id="invite-email"
+                    type="email"
+                    required
+                    placeholder="colleague@company.com"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="invite-role">Role</Label>
+                  <select
+                    id="invite-role"
+                    value={role}
+                    onChange={(e) => setRole(e.target.value as OrgRole)}
+                    className="h-10 rounded-md border border-slate-300 bg-white px-3 text-sm"
+                  >
+                    <option value="admin">Admin</option>
+                    <option value="reviewer">Reviewer</option>
+                    <option value="viewer">Viewer</option>
+                  </select>
+                </div>
+                <Button type="submit" variant="outline">
+                  Add Member
+                </Button>
+              </form>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {isAdmin && (invitesQuery.data?.length ?? 0) > 0 && (
         <Card>
           <CardHeader>
-            <CardTitle>Add Existing User</CardTitle>
-            <CardDescription>
-              Add a registered DocuCentral user to this organization.
-            </CardDescription>
+            <CardTitle>Invitations</CardTitle>
           </CardHeader>
           <CardContent>
-            <form
-              onSubmit={handleAddMember}
-              className="flex flex-wrap items-end gap-3"
-            >
-              <div className="min-w-[220px] flex-1 space-y-1.5">
-                <Label htmlFor="invite-email">User Email</Label>
-                <Input
-                  id="invite-email"
-                  type="email"
-                  required
-                  placeholder="colleague@company.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="invite-role">Role</Label>
-                <select
-                  id="invite-role"
-                  value={role}
-                  onChange={(e) => setRole(e.target.value as OrgRole)}
-                  className="h-10 rounded-md border border-slate-300 bg-white px-3 text-sm"
-                >
-                  <option value="admin">Admin</option>
-                  <option value="reviewer">Reviewer</option>
-                  <option value="viewer">Viewer</option>
-                </select>
-              </div>
-              <Button type="submit">Add Member</Button>
-            </form>
+            <div className="divide-y divide-slate-100">
+              {invitesQuery.data!.map((inv) => {
+                const statusLabel = inv.accepted_at
+                  ? "Accepted"
+                  : inv.revoked_at
+                    ? "Revoked"
+                    : "Pending";
+                return (
+                  <div
+                    key={inv.id}
+                    className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm"
+                  >
+                    <div>
+                      <p className="font-medium text-[#111827]">{inv.email}</p>
+                      <p className="text-xs text-slate-500">
+                        Role: {inv.role} · Expires{" "}
+                        {new Date(inv.expires_at).toLocaleDateString()}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Badge
+                        variant={
+                          inv.accepted_at
+                            ? "success"
+                            : inv.revoked_at
+                              ? "warning"
+                              : "secondary"
+                        }
+                      >
+                        {statusLabel}
+                      </Badge>
+                      {!inv.accepted_at && !inv.revoked_at && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => handleRevokeInvite(inv.id)}
+                        >
+                          Revoke
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </CardContent>
         </Card>
       )}
@@ -180,7 +328,7 @@ export default function TeamPage() {
                   className="flex flex-wrap items-center justify-between gap-3 py-3"
                 >
                   <div>
-                    <p className="text-sm font-medium text-slate-900">
+                    <p className="text-sm font-medium text-[#111827]">
                       {m.full_name}
                     </p>
                     <p className="text-xs text-slate-500">{m.email}</p>

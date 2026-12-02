@@ -1,4 +1,4 @@
-"""Pydantic schemas for organization and member endpoints."""
+"""Pydantic schemas for organization, member, and invitation endpoints."""
 
 from datetime import datetime
 from uuid import UUID
@@ -22,6 +22,10 @@ class InviteMemberRequest(BaseModel):
     role: OrgRole = OrgRole.REVIEWER
 
 
+class AcceptInviteRequest(BaseModel):
+    token: str = Field(min_length=16, max_length=256)
+
+
 class UpdateMemberRoleRequest(BaseModel):
     role: OrgRole
 
@@ -43,3 +47,24 @@ class MemberResponse(BaseModel):
     full_name: str
     role: str
     created_at: datetime
+
+
+class InviteResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    organization_id: UUID
+    email: str
+    role: str
+    expires_at: datetime
+    accepted_at: datetime | None
+    revoked_at: datetime | None
+    created_at: datetime
+
+
+class InvitePreviewResponse(BaseModel):
+    organization_id: UUID
+    organization_name: str
+    email: str
+    role: str
+    expires_at: datetime

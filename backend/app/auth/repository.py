@@ -79,6 +79,38 @@ class AuthRepository:
         return row[0], row[1]
 
     @staticmethod
+    async def list_active_user_sessions(
+        session: AsyncSession, user_id: UUID, *, now: datetime
+    ) -> list[Session]:
+        stmt = (
+            select(Session)
+            .where(
+                Session.user_id == user_id,
+                Session.idle_expires_at > now,
+                Session.absolute_expires_at > now,
+            )
+            .order_by(Session.last_seen_at.desc())
+        )
+        return list((await session.execute(stmt)).scalars().all())
+
+    @staticmethod
+    async def delete_user_session_by_id(
+        session: AsyncSession, *, user_id: UUID, session_id: UUID
+    ) -> int:
+        res = await session.execute(
+            delete(Session).where(Session.user_id == user_id, Session.id == session_id)
+        )
+        return int(res.rowcount or 0)  # type: ignore[attr-defined]
+
+    @staticmethod
+    async def delete_other_user_sessions(
+        session: AsyncSession, *, user_id: UUID, keep_session_id: UUID
+    ) -> None:
+        await session.execute(
+            delete(Session).where(Session.user_id == user_id, Session.id != keep_session_id)
+        )
+
+    @staticmethod
     async def delete_session_by_id(session: AsyncSession, session_id: UUID) -> None:
         await session.execute(delete(Session).where(Session.id == session_id))
 

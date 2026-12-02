@@ -1,6 +1,7 @@
 """Shared pytest fixtures for PostgreSQL integration, RLS, and API tests."""
 
 import os
+import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -29,11 +30,13 @@ os.environ.setdefault("DATABASE_URL", DEFAULT_APP_URL)
 os.environ.setdefault("MIGRATOR_DATABASE_URL", DEFAULT_ADMIN_URL)
 
 from alembic import command  # noqa: E402
-from app.auth.email import get_email_provider  # noqa: E402
+from app.auth.email import get_dev_outbox  # noqa: E402
 from app.auth.router import auth_rate_limiter  # noqa: E402
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.core.database import build_engine, build_session_factory  # noqa: E402
 from app.main import create_app  # noqa: E402
+
+_TEST_STORAGE_DIR = Path(tempfile.gettempdir()) / "docucentral_test_storage"
 
 
 def get_test_settings() -> Settings:
@@ -46,6 +49,7 @@ def get_test_settings() -> Settings:
         migrator_database_url=DEFAULT_ADMIN_URL,
         session_cookie_secure=False,
         cors_origins=["http://localhost:3000"],
+        local_storage_dir=str(_TEST_STORAGE_DIR),
     )
 
 
@@ -66,7 +70,7 @@ def _run_migrations() -> None:
 async def _clean_db(_run_migrations: None) -> AsyncIterator[None]:
     """Reset runtime tables and role passwords before each test."""
     auth_rate_limiter.reset()
-    get_email_provider().outbox.clear()
+    get_dev_outbox().clear()
 
     engine = build_engine(DEFAULT_ADMIN_URL, pool_size=2, max_overflow=0)
     async with engine.begin() as conn:
@@ -74,8 +78,15 @@ async def _clean_db(_run_migrations: None) -> AsyncIterator[None]:
         await conn.execute(text("ALTER ROLE docucentral_worker WITH PASSWORD 'wrk_pw';"))
         await conn.execute(
             text(
-                "TRUNCATE TABLE public.upload_intents, public.processing_jobs, "
-                "public.job_idempotency_keys, public.audit_events, "
+                "TRUNCATE TABLE public.eval_runs, public.eval_examples, public.eval_datasets, "
+                "public.webhook_deliveries, public.workflow_executions, public.workflow_rules, "
+                "public.notification_preferences, public.notifications, "
+                "public.conversation_messages, public.conversations, public.document_chunks, "
+                "public.review_decisions, public.review_tasks, "
+                "public.validation_results, public.extracted_fields, public.ai_runs, "
+                "public.document_types, public.document_pages, public.document_versions, "
+                "public.documents, public.organization_invites, public.upload_intents, "
+                "public.processing_jobs, public.job_idempotency_keys, public.audit_events, "
                 "public.password_reset_tokens, public.sessions, "
                 "public.organization_members, public.organizations, public.users "
                 "RESTART IDENTITY CASCADE;"

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import random
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -15,13 +16,23 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.database import build_engine, build_session_factory, set_tenant_context
-from app.processing.reaper import run_reaper_cycle
+from app.processing.reaper import (
+    DeleteObjectFn,
+    reconcile_expired_upload_intents,
+    run_reaper_cycle,
+    run_retention_cleanup,
+)
+from app.storage.backend import get_storage_backend
 
 logger = structlog.get_logger("docucentral.worker")
 
 
 class StaleLeaseError(RuntimeError):
     """Raised when a worker loses its fencing token / lease mid-execution."""
+
+
+class NonRetryableJobError(RuntimeError):
+    """Raised when a job fails permanently without backoff retries."""
 
 
 @dataclass(frozen=True)
@@ -42,12 +53,12 @@ JobHandler = Callable[[ClaimedJob], Awaitable[None]]
 
 
 async def _noop_handler(job: ClaimedJob) -> None:
-    """Default Phase 1 handler for foundation queue verification."""
+    """Explicit foundation queue smoke-test handler."""
     logger.info("job_executed_noop", job_id=job.id, job_type=job.job_type)
 
 
 class JobWorker:
-    """Polls public.claim_next_jobs() and executes jobs with leases and fencing tokens."""
+    """Polls public.claim_next_jobs() and executes registered handlers with leases & fencing."""
 
     def __init__(
         self,
@@ -56,13 +67,26 @@ class JobWorker:
         worker_id: str,
         lease_seconds: int = 120,
         poll_interval: float = 5.0,
+        max_concurrent_jobs: int = 1,
         handlers: dict[str, JobHandler] | None = None,
+        delete_object: DeleteObjectFn | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.worker_id = worker_id
         self.lease_seconds = lease_seconds
         self.poll_interval = poll_interval
-        self.handlers = handlers or {}
+        self.max_concurrent_jobs = max(1, max_concurrent_jobs)
+        self.handlers: dict[str, JobHandler] = {
+            "noop": _noop_handler,
+            "foundation.noop": _noop_handler,
+        }
+        if handlers:
+            self.handlers.update(handlers)
+        self.delete_object = delete_object
+
+    def register_handler(self, job_type: str, handler: JobHandler) -> None:
+        """Register or replace an async handler for a given job_type."""
+        self.handlers[job_type] = handler
 
     async def claim_batch(self, batch_size: int = 1) -> list[ClaimedJob]:
         """Claim pending jobs via SECURITY DEFINER public.claim_next_jobs()."""
@@ -243,12 +267,16 @@ class JobWorker:
         work_task = asyncio.current_task()
         assert work_task is not None
         hb = asyncio.create_task(self._heartbeat_loop(job, work_task))
-        handler = self.handlers.get(job.job_type, _noop_handler)
+        handler = self.handlers.get(job.job_type)
         try:
+            if handler is None:
+                raise NonRetryableJobError(f"No handler registered for job_type={job.job_type!r}")
             await handler(job)
             await self.complete_job(job)
         except (asyncio.CancelledError, StaleLeaseError):
             raise
+        except NonRetryableJobError as exc:
+            await self.fail_job(job, error_msg=str(exc), retryable=False)
         except Exception as exc:
             await self.fail_job(job, error_msg=f"{type(exc).__name__}: {exc}", retryable=True)
         finally:
@@ -256,34 +284,108 @@ class JobWorker:
             with contextlib.suppress(asyncio.CancelledError):
                 await hb
 
-    async def run_once(self) -> int:
-        """Claim and process up to 1 job and run a reaper sweep. Returns processed count."""
+    async def run_maintenance(self) -> None:
+        """Run reaper, upload-intent storage reconciler, and retention cleanup."""
         async with self.session_factory() as session:
             await run_reaper_cycle(session)
+            await reconcile_expired_upload_intents(
+                session,
+                worker_id=self.worker_id,
+                delete_object=self.delete_object,
+            )
+            await run_retention_cleanup(session)
 
-        jobs = await self.claim_batch(batch_size=1)
-        for job in jobs:
-            await self.process_one(job)
+    async def run_once(self, *, include_maintenance: bool = True) -> int:
+        """Claim and execute up to max_concurrent_jobs concurrently. Returns claimed count."""
+        if include_maintenance:
+            await self.run_maintenance()
+
+        jobs = await self.claim_batch(batch_size=self.max_concurrent_jobs)
+        if not jobs:
+            return 0
+
+        if len(jobs) == 1:
+            await self.process_one(jobs[0])
+        else:
+            results = await asyncio.gather(
+                *(self.process_one(j) for j in jobs),
+                return_exceptions=True,
+            )
+            for job, result in zip(jobs, results, strict=True):
+                if isinstance(result, Exception) and not isinstance(result, StaleLeaseError):
+                    logger.warning("worker_job_exception", job_id=job.id, error=str(result))
         return len(jobs)
 
 
-async def run_worker_forever(settings: Settings | None = None) -> None:
+async def run_worker_forever(
+    settings: Settings | None = None,
+    *,
+    handlers: dict[str, JobHandler] | None = None,
+    delete_object: DeleteObjectFn | None = None,
+    stop_event: asyncio.Event | None = None,
+) -> None:
     cfg = settings or get_settings()
     db_url = cfg.worker_database_url or cfg.database_url
-    engine = build_engine(db_url, pool_size=2, max_overflow=2)
+    engine = build_engine(
+        db_url,
+        pool_size=max(2, cfg.worker_max_concurrent_jobs + 1),
+        max_overflow=2,
+    )
     factory = build_session_factory(engine)
+    storage = get_storage_backend(cfg)
     worker = JobWorker(
         factory,
         worker_id=cfg.worker_id,
         lease_seconds=cfg.worker_lease_seconds,
         poll_interval=cfg.worker_poll_interval_seconds,
+        max_concurrent_jobs=cfg.worker_max_concurrent_jobs,
+        handlers=handlers,
+        delete_object=delete_object or storage.delete,
     )
-    logger.info("worker_started", worker_id=cfg.worker_id)
+    if handlers is None:
+        from app.ai.providers import get_ai_provider
+        from app.extraction.worker_handler import handle_classify_extract
+        from app.parsing.worker_handler import handle_parse_document
+        from app.rag.worker_handler import handle_index_document
+
+        ai_provider = get_ai_provider(cfg)
+        worker.register_handler(
+            "parse_document",
+            lambda job: handle_parse_document(job, session_factory=factory, storage=storage),
+        )
+        worker.register_handler(
+            "classify_extract",
+            lambda job: handle_classify_extract(
+                job, session_factory=factory, ai_provider=ai_provider, settings=cfg
+            ),
+        )
+        worker.register_handler(
+            "index_document",
+            lambda job: handle_index_document(
+                job, session_factory=factory, ai_provider=ai_provider
+            ),
+        )
+    logger.info(
+        "worker_started",
+        worker_id=cfg.worker_id,
+        max_concurrent_jobs=cfg.worker_max_concurrent_jobs,
+    )
+    last_maintenance = 0.0
     try:
-        while True:
-            processed = await worker.run_once()
+        while stop_event is None or not stop_event.is_set():
+            now = time.monotonic()
+            should_run_maintenance = (now - last_maintenance) >= cfg.worker_reaper_interval_seconds
+            processed = await worker.run_once(include_maintenance=should_run_maintenance)
+            if should_run_maintenance:
+                last_maintenance = time.monotonic()
             if processed == 0:
-                await asyncio.sleep(cfg.worker_poll_interval_seconds)
+                if stop_event is None:
+                    await asyncio.sleep(cfg.worker_poll_interval_seconds)
+                else:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            stop_event.wait(), timeout=cfg.worker_poll_interval_seconds
+                        )
     finally:
         await engine.dispose()
 

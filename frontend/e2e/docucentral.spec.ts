@@ -1,0 +1,101 @@
+import { expect, test } from "@playwright/test";
+
+test("full enterprise document lifecycle through browser UI", async ({
+  page,
+}) => {
+  const email = `e2e-${Date.now()}@acme.com`;
+
+  // 1. Register account
+  await page.goto("/register");
+  await page.getByLabel(/full name/i).fill("Priya E2E");
+  await page.getByLabel(/work email/i).fill(email);
+  await page.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await page.getByRole("button", { name: /create account/i }).click();
+
+  // 2. Create organization from overview prompt
+  await expect(page).toHaveURL(/\/overview/);
+  await page.getByLabel("Organization name").fill("E2E Enterprise Org");
+  await page.getByRole("button", { name: /create organization/i }).click();
+  await expect(page.getByLabel("Active Organization")).toContainText(
+    "E2E Enterprise Org",
+  );
+
+  // 3. Configure workflow automation rule for validation.failed
+  await page.getByRole("link", { name: /^workflows$/i }).click();
+  await expect(page).toHaveURL(/\/workflows/);
+  await page.getByLabel("Rule Name").fill("Finance Mismatch Alert");
+  await page.getByLabel("Notification Title").fill("Invoice Math Review Alert");
+  await page.getByRole("button", { name: /create rule/i }).click();
+  await expect(page.getByText("Finance Mismatch Alert")).toBeVisible();
+
+  // 4. Upload invoice with arithmetic mismatch to trigger parsing, validation, notification, & HITL review
+  await page.getByRole("link", { name: /^documents$/i }).click();
+  await expect(page).toHaveURL(/\/documents/);
+  const invoicePayload = [
+    "Vendor: Atlas Cloud LLC",
+    "Invoice Number: INV-E2E-42",
+    "Date: 2026-12-01",
+    "Subtotal: $100.00",
+    "Tax: $10.00",
+    "Total: $999.00",
+    "Payment terms are Net 30 via ACH wire.",
+  ].join("\n");
+
+  await page.locator("#doc-file").setInputFiles({
+    name: "atlas_invoice.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from(invoicePayload, "utf-8"),
+  });
+  await page.getByLabel("Title (optional)").fill("Atlas Cloud Invoice #42");
+  await page.getByRole("button", { name: /upload document/i }).click();
+  await expect(
+    page.getByRole("link", { name: "Atlas Cloud Invoice #42" }),
+  ).toBeVisible();
+
+  // 5. Wait for background worker to parse, classify/extract, trigger workflow & create review task
+  await page.getByRole("link", { name: /human review/i }).click();
+  await expect(page).toHaveURL(/\/reviews/);
+  await expect
+    .poll(
+      async () => {
+        await page.reload();
+        return await page.getByText("Atlas Cloud Invoice #42").count();
+      },
+      { timeout: 25_000, intervals: [1000, 1500, 2000] },
+    )
+    .toBeGreaterThan(0);
+
+  // 6. Open HITL review workspace, correct total amount to 110.00, and approve
+  await page.getByRole("button", { name: /open workspace/i }).first().click();
+  await expect(page).toHaveURL(/\/reviews\//);
+  const totalInput = page.locator("#field-total_amount");
+  await expect(totalInput).toBeVisible();
+  await totalInput.fill("110.00");
+  await page.getByRole("button", { name: /save corrections/i }).click();
+  await expect(page.getByText(/review marked as correct/i)).toBeVisible();
+
+  // 7. Verify Knowledge Base streaming RAG chat + clickable citation
+  await page.getByRole("link", { name: /knowledge base/i }).click();
+  await expect(page).toHaveURL(/\/chat/);
+  await page.getByLabel("Ask a question").fill("What are the Atlas Cloud payment terms?");
+  await page.getByRole("button", { name: /^send$/i }).click();
+  await expect(
+    page.getByRole("link", { name: /Atlas Cloud Invoice #42/i }),
+  ).toBeVisible({
+    timeout: 15_000,
+  });
+
+  // 8. Verify notification inbox captured the workflow alert
+  await page.getByRole("link", { name: /^notifications$/i }).click();
+  await expect(page).toHaveURL(/\/notifications/);
+  await expect(page.getByText("Invoice Math Review Alert")).toBeVisible();
+
+  // 9. Verify AI Ops & Audit Log views load cleanly
+  await page.getByRole("link", { name: /ai ops/i }).click();
+  await expect(page).toHaveURL(/\/ai-ops/);
+  await expect(page.getByText(/total ai runs/i)).toBeVisible();
+
+  await page.getByRole("link", { name: /audit log/i }).click();
+  await expect(page).toHaveURL(/\/audit/);
+  await expect(page.getByText(/document\.uploaded/i)).toBeVisible();
+});
