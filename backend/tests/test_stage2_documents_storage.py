@@ -29,6 +29,20 @@ async def test_local_storage_traversal_protection_and_roundtrip(tmp_path: Path) 
         with pytest.raises(BadRequestError):
             await store.put_bytes(bad_key, b"x")
 
+    # Deep nested directory exceeding Windows MAX_PATH (>240 chars) works cleanly
+    deep_root = tmp_path / ("sub_" * 25)
+    deep_store = LocalStorageBackend(deep_root)
+    deep_key = (
+        "orgs/11111111-1111-1111-1111-111111111111/"
+        "docs/22222222-2222-2222-2222-222222222222/v1/33333333-3333-3333-3333-333333333333"
+    )
+    deep_info = await deep_store.put_bytes(deep_key, b"deep-storage-payload")
+    assert deep_info.size_bytes == 20
+    assert await deep_store.exists(deep_key)
+    assert await deep_store.get_bytes(deep_key) == b"deep-storage-payload"
+    await deep_store.delete(deep_key)
+    assert not await deep_store.exists(deep_key)
+
 
 async def test_s3_storage_adapter_roundtrip() -> None:
     objects: dict[str, bytes] = {}

@@ -5,6 +5,7 @@ from typing import Any
 from uuid import UUID
 
 import httpx
+import structlog
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +14,8 @@ from app.documents.models import Document
 from app.notifications.models import Notification
 from app.workflows.models import WebhookDelivery, WorkflowExecution, WorkflowRule
 from app.workflows.ssrf import sign_webhook_payload, validate_webhook_url
+
+logger = structlog.get_logger("docucentral.workflows")
 
 
 def _matches_condition(condition: dict[str, Any], event_data: dict[str, Any]) -> bool:
@@ -183,6 +186,12 @@ class WorkflowService:
                         actions_taken.append(f"webhook:{resp.status_code}")
                     except Exception as exc:
                         err_msg = f"{type(exc).__name__}: {exc}"
+                        logger.warning(
+                            "workflow_webhook_failed",
+                            organization_id=str(organization_id),
+                            workflow_rule_id=str(rule.id),
+                            error=err_msg[:300],
+                        )
                         db.add(
                             WebhookDelivery(
                                 organization_id=organization_id,

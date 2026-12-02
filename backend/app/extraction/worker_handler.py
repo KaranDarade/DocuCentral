@@ -7,6 +7,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai.providers import AIProvider
+from app.audit.service import AuditService
 from app.core.config import Settings
 from app.core.database import set_tenant_context
 from app.documents.models import Document, DocumentPage, DocumentStatus
@@ -302,6 +303,15 @@ async def handle_classify_extract(
                 settings=settings,
             )
 
+        await AuditService.record(
+            db,
+            organization_id=doc.organization_id,
+            actor_user_id=None,
+            action="document.extracted",
+            resource_type="document",
+            resource_id=str(doc.id),
+            metadata=ev_data,
+        )
         await db.commit()
 
     logger.info(

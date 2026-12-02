@@ -6,6 +6,7 @@ import structlog
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.audit.service import AuditService
 from app.core.database import set_tenant_context
 from app.documents.models import Document, DocumentPage, DocumentStatus, DocumentVersion
 from app.parsing.pipeline import parse_document_bytes
@@ -137,6 +138,19 @@ async def handle_parse_document(
             payload={"page_count": len(parsed.pages)},
             priority=3,
             reprocess_seq=reprocess_seq,
+        )
+        await AuditService.record(
+            db,
+            organization_id=doc.organization_id,
+            actor_user_id=None,
+            action="document.parsed",
+            resource_type="document",
+            resource_id=str(doc.id),
+            metadata={
+                "version_number": ver.version_number,
+                "page_count": len(parsed.pages),
+                "ocr_pages": parsed.ocr_pages,
+            },
         )
         await db.commit()
 

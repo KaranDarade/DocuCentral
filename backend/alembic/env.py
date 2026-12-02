@@ -8,32 +8,10 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from app.audit.models import AuditEvent  # noqa: F401
-from app.auth.models import PasswordResetToken, Session, User  # noqa: F401
 from app.core.config import get_settings
-from app.core.database import Base
-from app.documents.models import Document, DocumentPage, DocumentVersion  # noqa: F401
-from app.eval.models import EvalDataset, EvalExample, EvalRun  # noqa: F401
-from app.extraction.models import (  # noqa: F401
-    AIRun,
-    DocumentType,
-    ExtractedField,
-    ValidationResult,
-)
-from app.notifications.models import Notification, NotificationPreference  # noqa: F401
-from app.organizations.models import (  # noqa: F401
-    Organization,
-    OrganizationInvite,
-    OrganizationMember,
-)
-from app.processing.models import (  # noqa: F401
-    JobIdempotencyKey,
-    ProcessingJob,
-    UploadIntent,
-)
-from app.rag.models import Conversation, ConversationMessage, DocumentChunk  # noqa: F401
-from app.reviews.models import ReviewDecision, ReviewTask  # noqa: F401
-from app.workflows.models import WebhookDelivery, WorkflowExecution, WorkflowRule  # noqa: F401
+from app.core.database import Base, import_all_models
+
+import_all_models()
 
 config = context.config
 

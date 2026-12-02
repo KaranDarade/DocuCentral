@@ -63,19 +63,30 @@ class StorageBackend(Protocol):
     async def exists(self, storage_key: str) -> bool: ...
 
 
+def _win_long_path(path: Path) -> Path:
+    """Apply Windows extended-length path prefix when paths approach MAX_PATH."""
+    if os.name == "nt":
+        raw = str(path)
+        if not raw.startswith("\\\\?\\") and len(raw) >= 200:
+            if raw.startswith("\\\\"):
+                return Path("\\\\?\\UNC\\" + raw[2:])
+            return Path("\\\\?\\" + raw)
+    return path
+
+
 class LocalStorageBackend:
     """Atomic, traversal-safe local filesystem storage backend."""
 
     def __init__(self, root_dir: str | Path) -> None:
         self.root = Path(root_dir).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+        _win_long_path(self.root).mkdir(parents=True, exist_ok=True)
 
     def _resolve_path(self, storage_key: str) -> Path:
         validate_storage_key(storage_key)
         candidate = (self.root / storage_key).resolve()
         if not candidate.is_relative_to(self.root):
             raise BadRequestError("Storage path escapes root.", code="invalid_storage_key")
-        return candidate
+        return _win_long_path(candidate)
 
     async def put_bytes(
         self, storage_key: str, data: bytes, *, content_type: str | None = None
@@ -98,7 +109,7 @@ class LocalStorageBackend:
         _ = content_type
         dest = self._resolve_path(storage_key)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+        tmp_path = dest.with_name(f".{uuid.uuid4().hex[:12]}.tmp")
 
         hasher = hashlib.sha256()
         total_bytes = 0

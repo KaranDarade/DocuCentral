@@ -15,7 +15,13 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
-from app.core.database import build_engine, build_session_factory, set_tenant_context
+from app.core.database import (
+    build_engine,
+    build_session_factory,
+    import_all_models,
+    set_tenant_context,
+)
+from app.core.logging import configure_logging
 from app.processing.reaper import (
     DeleteObjectFn,
     reconcile_expired_upload_intents,
@@ -71,6 +77,7 @@ class JobWorker:
         handlers: dict[str, JobHandler] | None = None,
         delete_object: DeleteObjectFn | None = None,
     ) -> None:
+        import_all_models()
         self.session_factory = session_factory
         self.worker_id = worker_id
         self.lease_seconds = lease_seconds
@@ -246,6 +253,42 @@ class JobWorker:
                     ),
                     {"org_id": str(job.organization_id), "idem_key": job.idempotency_key},
                 )
+                await session.execute(
+                    text(
+                        """
+                        UPDATE public.documents
+                        SET status = 'failed'::public.document_status,
+                            last_error = :err,
+                            updated_at = pg_catalog.now()
+                        WHERE id = :doc_id
+                          AND organization_id = :org_id
+                          AND status NOT IN ('approved', 'validated', 'archived')
+                        """
+                    ),
+                    {
+                        "err": error_msg[:4000],
+                        "doc_id": str(job.document_id),
+                        "org_id": str(job.organization_id),
+                    },
+                )
+                logger.error(
+                    "worker_job_dead",
+                    job_id=job.id,
+                    job_type=job.job_type,
+                    document_id=str(job.document_id),
+                    attempts=job.attempts,
+                    error=error_msg[:500],
+                )
+            elif (res.rowcount or 0) == 1:  # type: ignore[attr-defined]
+                logger.warning(
+                    "worker_job_retry_scheduled",
+                    job_id=job.id,
+                    job_type=job.job_type,
+                    document_id=str(job.document_id),
+                    attempts=job.attempts,
+                    max_attempts=job.max_attempts,
+                    next_run_at=next_run_at.isoformat(),
+                )
             await session.commit()
 
     async def _heartbeat_loop(self, job: ClaimedJob, work_task: asyncio.Task[None]) -> None:
@@ -276,8 +319,25 @@ class JobWorker:
         except (asyncio.CancelledError, StaleLeaseError):
             raise
         except NonRetryableJobError as exc:
+            logger.error(
+                "worker_job_failed_nonretryable",
+                job_id=job.id,
+                job_type=job.job_type,
+                document_id=str(job.document_id),
+                attempts=job.attempts,
+                error=str(exc),
+            )
             await self.fail_job(job, error_msg=str(exc), retryable=False)
         except Exception as exc:
+            logger.exception(
+                "worker_job_failed",
+                job_id=job.id,
+                job_type=job.job_type,
+                document_id=str(job.document_id),
+                attempts=job.attempts,
+                max_attempts=job.max_attempts,
+                error=f"{type(exc).__name__}: {exc}",
+            )
             await self.fail_job(job, error_msg=f"{type(exc).__name__}: {exc}", retryable=True)
         finally:
             hb.cancel()
@@ -287,13 +347,28 @@ class JobWorker:
     async def run_maintenance(self) -> None:
         """Run reaper, upload-intent storage reconciler, and retention cleanup."""
         async with self.session_factory() as session:
-            await run_reaper_cycle(session)
-            await reconcile_expired_upload_intents(
-                session,
-                worker_id=self.worker_id,
-                delete_object=self.delete_object,
-            )
-            await run_retention_cleanup(session)
+            for stage, coro_fn in (
+                ("reap_expired_leases", lambda: run_reaper_cycle(session)),
+                (
+                    "reconcile_upload_intents",
+                    lambda: reconcile_expired_upload_intents(
+                        session,
+                        worker_id=self.worker_id,
+                        delete_object=self.delete_object,
+                    ),
+                ),
+                ("retention_cleanup", lambda: run_retention_cleanup(session)),
+            ):
+                try:
+                    await coro_fn()
+                except Exception:
+                    await session.rollback()
+                    logger.exception(
+                        "worker_maintenance_failed",
+                        stage=stage,
+                        worker_id=self.worker_id,
+                    )
+                    raise
 
     async def run_once(self, *, include_maintenance: bool = True) -> int:
         """Claim and execute up to max_concurrent_jobs concurrently. Returns claimed count."""
@@ -325,6 +400,8 @@ async def run_worker_forever(
     stop_event: asyncio.Event | None = None,
 ) -> None:
     cfg = settings or get_settings()
+    configure_logging(debug=cfg.debug)
+    import_all_models()
     db_url = cfg.worker_database_url or cfg.database_url
     engine = build_engine(
         db_url,
@@ -374,10 +451,14 @@ async def run_worker_forever(
     try:
         while stop_event is None or not stop_event.is_set():
             now = time.monotonic()
-            should_run_maintenance = (now - last_maintenance) >= cfg.worker_reaper_interval_seconds
-            processed = await worker.run_once(include_maintenance=should_run_maintenance)
-            if should_run_maintenance:
-                last_maintenance = time.monotonic()
+            if (now - last_maintenance) >= cfg.worker_reaper_interval_seconds:
+                try:
+                    await worker.run_maintenance()
+                except Exception:
+                    logger.exception("worker_maintenance_cycle_failed", worker_id=cfg.worker_id)
+                finally:
+                    last_maintenance = time.monotonic()
+            processed = await worker.run_once(include_maintenance=False)
             if processed == 0:
                 if stop_event is None:
                     await asyncio.sleep(cfg.worker_poll_interval_seconds)

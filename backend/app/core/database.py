@@ -19,6 +19,21 @@ class Base(DeclarativeBase):
     """Base class for all SQLAlchemy ORM models."""
 
 
+def import_all_models() -> None:
+    """Import every ORM model module so Base.metadata resolves all FKs in workers and migrations."""
+    import app.audit.models  # noqa: F401
+    import app.auth.models  # noqa: F401
+    import app.documents.models  # noqa: F401
+    import app.eval.models  # noqa: F401
+    import app.extraction.models  # noqa: F401
+    import app.notifications.models  # noqa: F401
+    import app.organizations.models  # noqa: F401
+    import app.processing.models  # noqa: F401
+    import app.rag.models  # noqa: F401
+    import app.reviews.models  # noqa: F401
+    import app.workflows.models  # noqa: F401
+
+
 def build_engine(
     database_url: str,
     *,

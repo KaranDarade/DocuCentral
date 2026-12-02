@@ -149,3 +149,36 @@ async def test_end_to_end_parse_extract_validation_failure_and_hitl_correction(
         for v in ext_after.json()["validations"]
         if v["rule_key"] == "invoice_math_balance"
     )
+
+    # Re-running classify_extract on another invalid doc must not duplicate open review tasks
+    up2 = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={"file": ("inv_dup.txt", invoice_text, "text/plain")},
+    )
+    assert up2.status_code == 201
+    doc2_id = up2.json()["id"]
+    await worker.run_once(include_maintenance=False)
+    await worker.run_once(include_maintenance=False)
+    # Force a second classify_extract invocation directly for the same doc version
+    dup_job = (
+        await client.post(
+            "/api/v1/jobs",
+            headers={"X-Organization-Id": org_id},
+            json={
+                "document_id": doc2_id,
+                "document_ver": 1,
+                "job_type": "classify_extract",
+                "content_sha256": "force-rerun-sha",
+                "payload": {},
+            },
+        )
+    ).json()["job"]
+    await worker.run_once(include_maintenance=False)
+    assert dup_job is not None
+    pending = [
+        t
+        for t in (await client.get("/api/v1/reviews", headers={"X-Organization-Id": org_id})).json()
+        if t["document_id"] == doc2_id
+    ]
+    assert len(pending) == 1
