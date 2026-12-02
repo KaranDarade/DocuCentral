@@ -214,12 +214,13 @@ jobs:
           WORKER_MAX_CONCURRENT_JOBS="2" \
           CORS_ORIGINS='["http://127.0.0.1:3100"]' \
           FRONTEND_URL="http://127.0.0.1:3100" \
-          bash -c '
-            ../backend/.venv/bin/uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8100 &
+          bash -euo pipefail -c '
+            (cd ../backend && exec .venv/bin/uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8100) &
             API_PID=$!
-            ../backend/.venv/bin/python -m app.processing.worker &
+            (cd ../backend && exec .venv/bin/python -m app.processing.worker) &
             WRK_PID=$!
-            pnpm exec next start -H 127.0.0.1 -p 3100 &
+            cp -r .next/static .next/standalone/.next/static
+            PORT=3100 HOSTNAME=127.0.0.1 node .next/standalone/server.js &
             WEB_PID=$!
             trap "kill $API_PID $WRK_PID $WEB_PID 2>/dev/null || true" EXIT
             for i in $(seq 1 30); do
@@ -228,5 +229,7 @@ jobs:
               fi
               sleep 1
             done
+            curl -sf http://127.0.0.1:8100/health/ready >/dev/null
+            curl -sf http://127.0.0.1:3100/login >/dev/null
             pnpm exec playwright test
           '

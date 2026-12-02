@@ -58,12 +58,24 @@ test("full enterprise document lifecycle through browser UI", async ({
   await expect
     .poll(
       async () => {
+        const reviewsLoaded = page.waitForResponse(
+          (res) =>
+            res.url().includes("/api/v1/reviews") &&
+            res.request().method() === "GET" &&
+            res.status() === 200,
+          { timeout: 5_000 },
+        );
         await page.reload();
-        return await page.getByText("Atlas Cloud Invoice #42").count();
+        await reviewsLoaded;
+        return await page
+          .getByText("Atlas Cloud Invoice #42")
+          .waitFor({ state: "visible", timeout: 1_500 })
+          .then(() => true)
+          .catch(() => false);
       },
       { timeout: 25_000, intervals: [1000, 1500, 2000] },
     )
-    .toBeGreaterThan(0);
+    .toBe(true);
 
   // 6. Open HITL review workspace, correct total amount to 110.00, and approve
   await page.getByRole("button", { name: /open workspace/i }).first().click();
@@ -86,7 +98,9 @@ test("full enterprise document lifecycle through browser UI", async ({
   });
 
   // 8. Verify notification inbox captured the workflow alert
-  await page.getByRole("link", { name: /^notifications$/i }).click();
+  await page
+    .getByRole("link", { name: /^notifications(?:\s+\d+)?$/i })
+    .click();
   await expect(page).toHaveURL(/\/notifications/);
   await expect(page.getByText("Invoice Math Review Alert")).toBeVisible();
 
