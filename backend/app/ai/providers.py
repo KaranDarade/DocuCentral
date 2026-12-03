@@ -293,7 +293,9 @@ class OllamaAIProvider:
             ],
             "options": {"temperature": 0.1},
         }
-        async with httpx.AsyncClient(timeout=90.0) as client:
+        if self.model_name.lower().startswith("qwen3"):
+            payload["think"] = False
+        async with httpx.AsyncClient(timeout=180.0) as client:
             resp = await client.post(f"{self.base_url}/api/chat", json=payload)
             if resp.status_code >= 400:
                 raise AIProviderError(f"Ollama error {resp.status_code}: {resp.text[:300]}")
@@ -327,7 +329,7 @@ class OllamaAIProvider:
         user_prompt: str,
         usage_out: dict[str, int] | None = None,
     ) -> AsyncIterator[str]:
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model_name,
             "stream": True,
             "messages": [
@@ -336,8 +338,10 @@ class OllamaAIProvider:
             ],
             "options": {"temperature": 0.2},
         }
+        if self.model_name.lower().startswith("qwen3"):
+            payload["think"] = False
         async with (
-            httpx.AsyncClient(timeout=120.0) as client,
+            httpx.AsyncClient(timeout=180.0) as client,
             client.stream("POST", f"{self.base_url}/api/chat", json=payload) as resp,
         ):
             if resp.status_code >= 400:
@@ -356,7 +360,7 @@ class OllamaAIProvider:
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
                 f"{self.base_url}/api/embed",
                 json={"model": self.embed_model, "input": texts},
@@ -638,7 +642,7 @@ class OpenAIProvider:
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await client.post(
                 "https://api.openai.com/v1/embeddings",
                 headers={"Authorization": f"Bearer {self.api_key}"},

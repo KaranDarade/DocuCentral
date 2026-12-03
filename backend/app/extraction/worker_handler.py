@@ -33,6 +33,39 @@ def _locate_quote_page(quote: str | None, pages: list[DocumentPage]) -> int | No
     return pages[0].page_number
 
 
+_QUALITATIVE_CONFIDENCE: dict[str, float] = {
+    "high": 0.9,
+    "medium": 0.65,
+    "moderate": 0.65,
+    "low": 0.35,
+}
+
+
+def _parse_confidence(raw: object, *, default: float = 0.5) -> float:
+    """Coerce numeric, percentage, or qualitative LLM confidence labels into [0.0, 1.0]."""
+    if isinstance(raw, bool):
+        return default
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if 1.0 < val <= 100.0:
+            val /= 100.0
+        return min(1.0, max(0.0, val))
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in _QUALITATIVE_CONFIDENCE:
+            return _QUALITATIVE_CONFIDENCE[cleaned]
+        has_pct = cleaned.endswith("%")
+        num_str = cleaned[:-1].strip() if has_pct else cleaned
+        try:
+            val = float(num_str)
+        except ValueError:
+            return default
+        if has_pct or (1.0 < val <= 100.0):
+            val /= 100.0
+        return min(1.0, max(0.0, val))
+    return default
+
+
 async def handle_classify_extract(
     job: ClaimedJob,
     *,
@@ -209,7 +242,7 @@ async def handle_classify_extract(
 
         field_values: dict[str, str | None] = {}
         low_confidence = False
-        cls_conf = float(cls_res.data.get("confidence", 0.5))
+        cls_conf = _parse_confidence(cls_res.data.get("confidence"), default=0.5)
         effective_cls_conf = (
             apply_temperature(cls_conf, fitted_temperature)
             if fitted_temperature is not None
@@ -223,8 +256,8 @@ async def handle_classify_extract(
             item = extracted_by_key.get(key, {})
             raw_val_obj = item.get("value")
             raw_val = str(raw_val_obj).strip() if raw_val_obj is not None else None
-            conf_obj = item.get("confidence", 0.0 if raw_val is None else 0.7)
-            raw_conf = float(conf_obj) if isinstance(conf_obj, (int, float, str)) else 0.5
+            conf_default = 0.0 if raw_val is None else 0.7
+            raw_conf = _parse_confidence(item.get("confidence", conf_default), default=conf_default)
             cal_conf = (
                 round(apply_temperature(raw_conf, fitted_temperature), 4)
                 if fitted_temperature is not None

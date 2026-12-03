@@ -874,3 +874,16 @@ async def test_calibrated_confidence_applied_only_with_fitted_eval_model(
     assert total_after["calibrated_confidence"] == pytest.approx(
         round(apply_temperature(0.9, 1.8), 4)
     )
+
+
+def test_parse_confidence_coerces_qualitative_and_percentage_labels() -> None:
+    from app.extraction.worker_handler import _parse_confidence
+
+    assert _parse_confidence("high") == pytest.approx(0.9)
+    assert _parse_confidence("Medium ") == pytest.approx(0.65)
+    assert _parse_confidence("low") == pytest.approx(0.35)
+    assert _parse_confidence("92%") == pytest.approx(0.92)
+    assert _parse_confidence(85) == pytest.approx(0.85)
+    assert _parse_confidence(1.5) == pytest.approx(0.015)
+    assert _parse_confidence("unparseable", default=0.55) == pytest.approx(0.55)
+    assert _parse_confidence(True, default=0.5) == pytest.approx(0.5)
