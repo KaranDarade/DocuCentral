@@ -148,8 +148,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate Docker Compose configuration
-        run: docker compose config --quiet
+      - name: Validate Docker Compose configuration & staging security
+        run: |
+          docker compose config --quiet
+          python3 deploy/scripts/check-staging-compose.py
 
       - name: Install uv and Python 3.12
         uses: astral-sh/setup-uv@v5

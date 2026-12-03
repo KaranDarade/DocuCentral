@@ -1,12 +1,19 @@
-# Production-like Remote Staging Overlay
+# Production-like Remote Staging Overlay (Requires Docker Compose >= 2.24.4 for `!reset`)
 # Usage:
 #   docker compose -f docker-compose.yml -f docker-compose.staging.yml up -d --build
-# Requires .env populated with strong SECRET_KEY, managed/staging passwords,
-# STAGING_DOMAIN, CORS_ORIGINS, FRONTEND_URL, S3_*, SMTP_*, and selected AI_PROVIDER secrets.
+# Fail-closed: requires explicit SECRET_KEY, database passwords, STAGING_DOMAIN, CORS/FRONTEND URLs,
+# and explicit STORAGE_BACKEND / EMAIL_PROVIDER / AI_PROVIDER / EMBEDDING_PROVIDER choices in .env.
 
 services:
   db:
-    ports: []
+    ports: !reset []
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for staging}
+      POSTGRES_DB: ${POSTGRES_DB:-docucentral}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Set APP_DB_PASSWORD for staging}
+      WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:?Set WORKER_DB_PASSWORD for staging}
+      MIGRATOR_DB_PASSWORD: ${MIGRATOR_DB_PASSWORD:?Set MIGRATOR_DB_PASSWORD for staging}
     deploy:
       resources:
         limits:
@@ -18,16 +25,25 @@ services:
         max-file: "5"
 
   backend:
-    ports: []
+    ports: !reset []
     expose:
       - "8000"
     environment:
       APP_ENV: production
+      DEBUG: "false"
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY (at least 32 cryptographically random characters) for staging}
+      DATABASE_URL: postgresql+asyncpg://docucentral_app:${APP_DB_PASSWORD:?Set APP_DB_PASSWORD for staging}@db:5432/${POSTGRES_DB:-docucentral}
+      WORKER_DATABASE_URL: postgresql+asyncpg://docucentral_worker:${WORKER_DB_PASSWORD:?Set WORKER_DB_PASSWORD for staging}@db:5432/${POSTGRES_DB:-docucentral}
+      MIGRATOR_DATABASE_URL: postgresql+asyncpg://docucentral_migrator:${MIGRATOR_DB_PASSWORD:?Set MIGRATOR_DB_PASSWORD for staging}@db:5432/${POSTGRES_DB:-docucentral}
       SESSION_COOKIE_SECURE: "true"
       TRUST_PROXY_HEADERS: "true"
       WEBHOOK_ALLOW_PRIVATE_IPS: "false"
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS to exact https:// staging origin JSON list}
       FRONTEND_URL: ${FRONTEND_URL:?Set FRONTEND_URL to exact https:// staging origin}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:?Set STORAGE_BACKEND (s3 or local) for staging}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:?Set EMAIL_PROVIDER (smtp or console) for staging}
+      AI_PROVIDER: ${AI_PROVIDER:?Set AI_PROVIDER (gemini, openai, ollama, or deterministic) for staging}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:?Set EMBEDDING_PROVIDER (gemini, openai, ollama, or deterministic) for staging}
     deploy:
       resources:
         limits:
@@ -41,9 +57,19 @@ services:
   worker:
     environment:
       APP_ENV: production
+      DEBUG: "false"
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY (at least 32 cryptographically random characters) for staging}
+      DATABASE_URL: postgresql+asyncpg://docucentral_app:${APP_DB_PASSWORD:?Set APP_DB_PASSWORD for staging}@db:5432/${POSTGRES_DB:-docucentral}
+      WORKER_DATABASE_URL: postgresql+asyncpg://docucentral_worker:${WORKER_DB_PASSWORD:?Set WORKER_DB_PASSWORD for staging}@db:5432/${POSTGRES_DB:-docucentral}
       SESSION_COOKIE_SECURE: "true"
       TRUST_PROXY_HEADERS: "true"
       WEBHOOK_ALLOW_PRIVATE_IPS: "false"
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS to exact https:// staging origin JSON list}
+      FRONTEND_URL: ${FRONTEND_URL:?Set FRONTEND_URL to exact https:// staging origin}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:?Set STORAGE_BACKEND (s3 or local) for staging}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:?Set EMAIL_PROVIDER (smtp or console) for staging}
+      AI_PROVIDER: ${AI_PROVIDER:?Set AI_PROVIDER (gemini, openai, ollama, or deterministic) for staging}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:?Set EMBEDDING_PROVIDER (gemini, openai, ollama, or deterministic) for staging}
       WORKER_MAX_CONCURRENT_JOBS: ${WORKER_MAX_CONCURRENT_JOBS:-4}
     deploy:
       resources:
@@ -56,7 +82,7 @@ services:
         max-file: "5"
 
   frontend:
-    ports: []
+    ports: !reset []
     expose:
       - "3000"
     environment:
@@ -83,7 +109,7 @@ services:
       - "80:80"
       - "443:443"
     environment:
-      STAGING_DOMAIN: ${STAGING_DOMAIN:-localhost}
+      STAGING_DOMAIN: ${STAGING_DOMAIN:?Set STAGING_DOMAIN to public staging hostname}
     volumes:
       - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

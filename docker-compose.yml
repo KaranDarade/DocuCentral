@@ -125,6 +125,13 @@ services:
       EXTRACTION_REVIEW_CONFIDENCE_THRESHOLD: ${EXTRACTION_REVIEW_CONFIDENCE_THRESHOLD:-0.80}
       RAG_EMBEDDING_DIM: ${RAG_EMBEDDING_DIM:-768}
       WEBHOOK_ALLOW_PRIVATE_IPS: ${WEBHOOK_ALLOW_PRIVATE_IPS:-false}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-noreply@docucentral.local}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
     volumes:
       - docucentral_storage:/app/data/storage
     command: ["python", "-m", "app.processing.worker"]

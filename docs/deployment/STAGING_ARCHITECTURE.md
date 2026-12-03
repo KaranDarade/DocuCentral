@@ -30,10 +30,16 @@ Private Network:
 
 ## 3. Environment & Secret Management
 
-- Generate `SECRET_KEY` via `openssl rand -hex 32` (`>= 32` chars).
+- **Minimum Docker Compose version:** `>= v2.24.4` (required by `ports: !reset []` in `docker-compose.staging.yml` so `db`, `backend`, and `frontend` clear all inherited development host ports, leaving ONLY `proxy` exposing `80` and `443`).
+- Generate `SECRET_KEY` via `openssl rand -hex 32` (`>= 32` cryptographically random chars) and unique strong passwords (`>= 12` chars) for `POSTGRES_PASSWORD`, `APP_DB_PASSWORD`, `WORKER_DB_PASSWORD`, and `MIGRATOR_DB_PASSWORD`.
+- **Fail-closed defaults:** `docker-compose.staging.yml` and `deploy/caddy/Caddyfile` have no credential or localhost fallbacks; missing `SECRET_KEY`, DB passwords, `STAGING_DOMAIN`, `CORS_ORIGINS`, `FRONTEND_URL`, `STORAGE_BACKEND`, `EMAIL_PROVIDER`, `AI_PROVIDER`, or `EMBEDDING_PROVIDER` fail Compose rendering immediately, and `Settings` rejects known development fallback values, accidental `APP_ENV=development`, or `SESSION_COOKIE_SECURE=false`.
+- Verify staging Compose topology before deploy:
+  ```bash
+  python3 deploy/scripts/check-staging-compose.py
+  ```
 - Keep all credentials in the host secret manager or protected `.env` (`chmod 600 .env`, never committed to Git).
 - **Zero frontend secret leakage:** `frontend` receives ONLY `BACKEND_INTERNAL_URL` (runtime App Router proxy). Never expose `SECRET_KEY`, database URLs, S3 keys, SMTP passwords, or AI API keys under `NEXT_PUBLIC_*` or `frontend.environment`.
-- **Staging TLS & Cookies:** Set `APP_ENV=production`, `SESSION_COOKIE_SECURE=true`, `TRUST_PROXY_HEADERS=true`, `WEBHOOK_ALLOW_PRIVATE_IPS=false`, and exact `https://` URLs in `CORS_ORIGINS` and `FRONTEND_URL`.
+- **Staging TLS & Cookies:** `APP_ENV=production`, `SESSION_COOKIE_SECURE=true`, `TRUST_PROXY_HEADERS=true`, `WEBHOOK_ALLOW_PRIVATE_IPS=false`, and exact non-local `https://` URLs in `CORS_ORIGINS` and `FRONTEND_URL`.
 
 ## 4. Embedding Model Separation & Re-Indexing Cutover
 

@@ -1,9 +1,41 @@
 """Application settings loaded from environment variables."""
 
 from functools import lru_cache
+from urllib.parse import unquote, urlparse
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEPLOYED_ENVS = frozenset({"production", "prod", "staging", "stage"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_KNOWN_DEV_SECRETS = frozenset(
+    {
+        "local-dev-secret-key-change-before-production-use",
+        "replace-with-at-least-32-character-random-secret-key",
+        "test-secret-key-at-least-thirty-two-chars-long",
+        "ci-e2e-secret-key-at-least-thirty-two-chars-long",
+        "changeme",
+        "secret",
+        "development",
+    }
+)
+_KNOWN_DEV_PASSWORDS = frozenset(
+    {
+        "dev_postgres_pw",
+        "dev_app_pw",
+        "dev_worker_pw",
+        "dev_migrator_pw",
+        "postgres",
+        "password",
+        "changeme",
+        "app_pw",
+        "wrk_pw",
+        "ci_migrator_pw",
+        "ci_postgres_password",
+        "minioadmin",
+        "secret",
+    }
+)
 
 
 class Settings(BaseSettings):
@@ -106,8 +138,130 @@ class Settings(BaseSettings):
         if provider == "ollama" and not self.ollama_base_url.strip():
             raise ValueError(f"OLLAMA_BASE_URL is required when {env_var}=ollama.")
 
+    @staticmethod
+    def _is_remote_https_url(url: str) -> bool:
+        parsed = urlparse(url.strip())
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme.lower() == "https" and bool(host) and host not in _LOOPBACK_HOSTS
+
+    @staticmethod
+    def _validate_db_url_password(url: str, *, env_var: str) -> None:
+        parsed = urlparse(url.strip())
+        password = unquote(parsed.password) if parsed.password is not None else ""
+        if not password:
+            raise ValueError(
+                f"{env_var} must include an explicit non-empty database password in "
+                "production/staging."
+            )
+        low_pw = password.lower()
+        if (
+            low_pw in _KNOWN_DEV_PASSWORDS
+            or low_pw.startswith(("dev_", "replace-", "changeme"))
+            or len(password) < 12
+        ):
+            raise ValueError(
+                f"{env_var} password cannot use a known development fallback or weak credential "
+                "(<12 characters) in production/staging."
+            )
+
+    def _validate_deployed_security(self) -> None:
+        secret = self.secret_key.strip()
+        if (
+            "secret_key" not in self.model_fields_set
+            or len(secret) < 32
+            or secret.lower() in _KNOWN_DEV_SECRETS
+            or secret.lower().startswith(("replace-", "local-dev-", "dev-"))
+            or len(set(secret)) < 10
+        ):
+            raise ValueError(
+                "SECRET_KEY must be explicitly set to at least 32 cryptographically random "
+                "characters in production/staging and must not use a development fallback."
+            )
+
+        self._validate_db_url_password(self.database_url, env_var="DATABASE_URL")
+        if not (self.worker_database_url and self.worker_database_url.strip()):
+            raise ValueError("WORKER_DATABASE_URL is required in production/staging.")
+        self._validate_db_url_password(self.worker_database_url, env_var="WORKER_DATABASE_URL")
+        if self.migrator_database_url and self.migrator_database_url.strip():
+            self._validate_db_url_password(
+                self.migrator_database_url, env_var="MIGRATOR_DATABASE_URL"
+            )
+
+        if self.debug:
+            raise ValueError("DEBUG must be false in production/staging.")
+        if not self.session_cookie_secure:
+            raise ValueError("SESSION_COOKIE_SECURE must be true in production/staging.")
+        if not self.trust_proxy_headers:
+            raise ValueError(
+                "TRUST_PROXY_HEADERS must be true in production/staging behind reverse proxy."
+            )
+        if self.webhook_allow_private_ips:
+            raise ValueError("WEBHOOK_ALLOW_PRIVATE_IPS must be false in production/staging.")
+
+        if "frontend_url" not in self.model_fields_set or not self._is_remote_https_url(
+            self.frontend_url
+        ):
+            raise ValueError(
+                "FRONTEND_URL must be explicitly set to a non-local https:// origin in "
+                "production/staging."
+            )
+        if (
+            "cors_origins" not in self.model_fields_set
+            or not self.cors_origins
+            or any("*" in o or not self._is_remote_https_url(o) for o in self.cors_origins)
+        ):
+            raise ValueError(
+                "CORS_ORIGINS must be explicitly set to exact non-local https:// origins in "
+                "production/staging."
+            )
+
+        if "storage_backend" not in self.model_fields_set:
+            raise ValueError("STORAGE_BACKEND must be explicitly set in production/staging.")
+        if "email_provider" not in self.model_fields_set:
+            raise ValueError("EMAIL_PROVIDER must be explicitly set in production/staging.")
+        if "ai_provider" not in self.model_fields_set:
+            raise ValueError("AI_PROVIDER must be explicitly set in production/staging.")
+        if "embedding_provider" not in self.model_fields_set or not (
+            self.embedding_provider and self.embedding_provider.strip()
+        ):
+            raise ValueError("EMBEDDING_PROVIDER must be explicitly set in production/staging.")
+
+        if (
+            self.s3_secret_access_key
+            and self.s3_secret_access_key.strip().lower() in _KNOWN_DEV_PASSWORDS
+        ):
+            raise ValueError(
+                "S3_SECRET_ACCESS_KEY cannot use a known development credential in "
+                "production/staging."
+            )
+        if self.smtp_password and self.smtp_password.strip().lower() in _KNOWN_DEV_PASSWORDS:
+            raise ValueError(
+                "SMTP_PASSWORD cannot use a known development credential in production/staging."
+            )
+        if (
+            self.email_provider.lower().strip() == "smtp"
+            and self.smtp_username
+            and self.smtp_username.strip()
+            and not (self.smtp_password and self.smtp_password.strip())
+        ):
+            raise ValueError("SMTP_PASSWORD is required when SMTP_USERNAME is set.")
+
     @model_validator(mode="after")
     def _validate_provider_requirements(self) -> "Settings":
+        env = self.app_env.lower().strip()
+        if env == "development" and (
+            self.session_cookie_secure
+            or self._is_remote_https_url(self.frontend_url)
+            or any(self._is_remote_https_url(o) for o in self.cors_origins)
+        ):
+            raise ValueError(
+                "APP_ENV cannot be 'development' when SESSION_COOKIE_SECURE=true or non-local "
+                "https:// origins (FRONTEND_URL / CORS_ORIGINS) are configured."
+            )
+
+        if env in _DEPLOYED_ENVS:
+            self._validate_deployed_security()
+
         if self.rag_embedding_dim != 768:
             raise ValueError(
                 "RAG_EMBEDDING_DIM must be 768 to match the database vector(768) schema."
