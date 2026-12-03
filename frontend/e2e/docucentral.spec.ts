@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 test("full enterprise document lifecycle through browser UI", async ({
+  context,
   page,
 }) => {
   const email = `e2e-${Date.now()}@acme.com`;
@@ -104,12 +105,79 @@ test("full enterprise document lifecycle through browser UI", async ({
   await expect(page).toHaveURL(/\/notifications/);
   await expect(page.getByText("Invoice Math Review Alert")).toBeVisible();
 
-  // 9. Verify AI Ops & Audit Log views load cleanly
+  // 9. Verify AI Ops, Custom Document Types in Settings, & Audit Log
   await page.getByRole("link", { name: /ai ops/i }).click();
   await expect(page).toHaveURL(/\/ai-ops/);
   await expect(page.getByText(/total ai runs/i)).toBeVisible();
 
+  await page.getByRole("link", { name: /^settings$/i }).click();
+  await expect(page).toHaveURL(/\/settings/);
+  await page.getByLabel("Slug").fill("service_order");
+  await page.getByLabel("Display Name").fill("Service Order");
+  await page.getByRole("button", { name: /create document type/i }).click();
+  await expect(page.getByText(/service_order/i)).toBeVisible();
+
   await page.getByRole("link", { name: /audit log/i }).click();
   await expect(page).toHaveURL(/\/audit/);
   await expect(page.getByText(/document\.uploaded/i)).toBeVisible();
+
+  // 10. Verify inline Blob preview, authenticated download filename, & multi-tab org isolation
+  await page.getByRole("link", { name: /^documents$/i }).click();
+  await page.getByRole("link", { name: "Atlas Cloud Invoice #42" }).click();
+  await expect(page).toHaveURL(/\/documents\/[a-f0-9-]+/);
+  const docUrl = page.url();
+
+  // Inline preview renders via authenticated blob URL inside SAMEORIGIN iframe
+  await page.getByRole("button", { name: /original file preview/i }).click();
+  const previewFrame = page.locator('iframe[title="Atlas Cloud Invoice #42"]');
+  await expect(previewFrame).toBeVisible();
+  const frameSrc = await previewFrame.getAttribute("src");
+  expect(frameSrc).toMatch(/^blob:/);
+
+  // Authenticated download preserves server filename
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: /^download$/i }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe("atlas_invoice.txt");
+
+  // Create second org, open Tab 2 switched to Org B, verify Org A doc is isolated while Tab 1 still downloads
+  await page.getByRole("button", { name: /new organization/i }).click();
+  await page.getByLabel("Organization name").fill("E2E Secondary Org");
+  await page.getByRole("button", { name: /create organization/i }).click();
+  await expect(page.getByLabel("Active Organization")).toContainText(
+    "E2E Secondary Org",
+  );
+
+  const switcher = page.getByLabel("Active Organization");
+  const primaryOrgOption = await switcher
+    .locator("option", { hasText: "E2E Enterprise Org" })
+    .getAttribute("value");
+  const secondaryOrgOption = await switcher
+    .locator("option", { hasText: "E2E Secondary Org" })
+    .getAttribute("value");
+  expect(primaryOrgOption).toBeTruthy();
+  expect(secondaryOrgOption).toBeTruthy();
+
+  // Switch Tab 1 back to Org A so Tab 1 stays in E2E Enterprise Org
+  await switcher.selectOption(primaryOrgOption!);
+  await expect(page.getByText("Atlas Cloud Invoice #42")).toBeVisible();
+
+  // Open Tab 2 on the same document URL and switch Tab 2 to Org B -> isolated 404
+  const secondTab = await context.newPage();
+  await secondTab.goto(docUrl);
+  const tab2Switcher = secondTab.getByLabel("Active Organization");
+  await expect(tab2Switcher).toBeVisible();
+  await tab2Switcher.selectOption(secondaryOrgOption!);
+  await expect(
+    secondTab.getByText(/document not found or inaccessible/i),
+  ).toBeVisible();
+
+  // Tab 1 still holds its own Org A context and downloads cleanly without reloading
+  const [tab1Download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: /^download$/i }).click(),
+  ]);
+  expect(tab1Download.suggestedFilename()).toBe("atlas_invoice.txt");
+  await secondTab.close();
 });

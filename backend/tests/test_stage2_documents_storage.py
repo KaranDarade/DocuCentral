@@ -1,6 +1,7 @@
 """Stage 2 tests: storage backends, magic-byte MIME verification, and two-phase uploads."""
 
 import io
+import os
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -182,8 +183,18 @@ async def test_document_upload_intent_isolation_download_and_delete(
     assert dl.content == pdf_bytes
     assert "sandbox" in dl.headers["content-security-policy"]
     assert dl.headers["x-content-type-options"] == "nosniff"
+    assert dl.headers["x-frame-options"] == "SAMEORIGIN"
+    assert "inline;" in dl.headers["content-disposition"]
 
-    # Cross-org user receives 404 (zero tenant leakage)
+    attach = await client.get(
+        f"/api/v1/documents/{doc_id}/download",
+        headers={"X-Organization-Id": org_a},
+    )
+    assert attach.status_code == 200
+    assert attach.headers["x-frame-options"] == "DENY"
+    assert "attachment;" in attach.headers["content-disposition"]
+
+    # Cross-org user receives 404 on metadata and download/preview (zero tenant leakage)
     await client.post("/api/v1/auth/logout")
     await client.post(
         "/api/v1/auth/register",
@@ -192,3 +203,112 @@ async def test_document_upload_intent_isolation_download_and_delete(
     org_b = (await client.post("/api/v1/organizations", json={"name": "Doc Org B"})).json()["id"]
     cross = await client.get(f"/api/v1/documents/{doc_id}", headers={"X-Organization-Id": org_b})
     assert cross.status_code == 404
+    cross_dl = await client.get(
+        f"/api/v1/documents/{doc_id}/download?inline=true",
+        headers={"X-Organization-Id": org_b},
+    )
+    assert cross_dl.status_code == 404
+
+    # Unauthenticated preview fails with 401
+    client.cookies.clear()
+    unauth = await client.get(
+        f"/api/v1/documents/{doc_id}/download?inline=true",
+        headers={"X-Organization-Id": org_a},
+    )
+    assert unauth.status_code == 401
+
+
+async def test_large_and_malicious_ooxml_validation(client: AsyncClient) -> None:
+    await client.post(
+        "/api/v1/auth/register",
+        json={"email": "ooxml@example.com", "full_name": "OOXML User", "password": "Password123!"},
+    )
+    org_id = (await client.post("/api/v1/organizations", json={"name": "OOXML Org"})).json()["id"]
+
+    # 1. Legitimate > 10 MB DOCX upload succeeds through full bounded ZIP validation
+    large_buf = io.BytesIO()
+    incompressible_payload = os.urandom(11 * 1024 * 1024)
+    with zipfile.ZipFile(large_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", "<document><p>Large Valid Contract</p></document>")
+        zf.writestr("word/media/attachment.bin", incompressible_payload)
+    up_large = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={
+            "file": (
+                "large_contract.docx",
+                large_buf.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up_large.status_code == 201
+    assert (
+        up_large.json()["mime_type"]
+        == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+    assert up_large.json()["size_bytes"] > 10 * 1024 * 1024
+
+    # 2. Zip bomb exceeding compression ratio (>100:1) is rejected even below 50 MB upload cap
+    bomb_buf = io.BytesIO()
+    with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", "<document/>")
+        zf.writestr("word/bomb.txt", b"A" * (5 * 1024 * 1024))
+    bomb_res = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={"file": ("bomb.docx", bomb_buf.getvalue(), "application/octet-stream")},
+    )
+    assert bomb_res.status_code == 415
+
+    # 3. Path traversal inside ZIP entry is rejected
+    trav_buf = io.BytesIO()
+    with zipfile.ZipFile(trav_buf, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", "<document/>")
+        zf.writestr("../../evil.txt", "pwned")
+    trav_res = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={"file": ("traversal.docx", trav_buf.getvalue(), "application/octet-stream")},
+    )
+    assert trav_res.status_code == 415
+
+    # 4. Disguised XLSX uploaded with .docx extension is rejected
+    disguised_buf = io.BytesIO()
+    with zipfile.ZipFile(disguised_buf, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+    disguised_res = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={"file": ("disguised.docx", disguised_buf.getvalue(), "application/octet-stream")},
+    )
+    assert disguised_res.status_code == 415
+
+    # 5. Corrupt PK header archive is rejected cleanly
+    corrupt_res = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={
+            "file": ("corrupt.docx", b"PK\x03\x04corrupt_central_dir", "application/octet-stream")
+        },
+    )
+    assert corrupt_res.status_code == 415
+
+    # 6. Direct archive entry-count guard (>10_000 entries) rejects archive bomb
+    many_buf = io.BytesIO()
+    with zipfile.ZipFile(many_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/document.xml", "<document/>")
+        for idx in range(10_005):
+            zf.writestr(f"word/e_{idx}.txt", b"x")
+    with pytest.raises(UnsupportedMediaTypeError):
+        verify_uploaded_mime(
+            filename="many_entries.docx",
+            declared_content_type="application/octet-stream",
+            header_bytes=many_buf.getvalue()[:1024],
+            office_archive_stream=many_buf,
+        )

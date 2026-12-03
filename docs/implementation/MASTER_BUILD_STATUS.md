@@ -1,8 +1,8 @@
 # DocuCentral — Master End-to-End Build Status
 
-**Branch:** `feature/phase-1-foundation`  
-**Repository:** https://github.com/KaranDarade/DocuCentral  
-**Updated:** 2026-12-02  
+**Branch:** `feature/phase-1-foundation`
+**Repository:** https://github.com/KaranDarade/DocuCentral
+**Updated:** 2026-12-03
 
 ## Stage Tracker
 
@@ -17,4 +17,22 @@
 | Stage 6 | Chunking, Custom `pgvector` Hybrid RAG, Citations & Streaming Chat | Complete | Hybrid FTS/dense search + SSE streaming + citation persistence verified |
 | Stage 7 | Workflow Automation Rules, Signed Webhooks & Notifications Inbox | Complete | SSRF checks, HMAC signing, workflow triggers & notifications inbox verified |
 | Stage 8 | AI Ops, 70/30 Evaluation Harness & Confidence Calibration (ECE / Brier) | Complete | Deterministic 70/30 split, temperature calibration, ECE/Brier & summary verified |
-| Stage 9 | Complete Responsive Enterprise UI, Playwright E2E, Docker Worker, CI & Deployment Docs | Complete | All 27 backend integration tests, 12 Vitest tests, Playwright E2E & CI checks verified |
+| Stage 9 | Complete Responsive Enterprise UI, Playwright E2E, Docker Worker, CI & Deployment Docs | Complete | 27 backend integration tests, 12 Vitest tests, Playwright E2E & CI checks verified |
+| Stage 10 | Production Hardening Remediation (P1/P2 Release Audit Blockers) | Complete | 39 backend Pytest + 14 Vitest + Playwright E2E (incl. preview/download/multi-tab) verified |
+
+## Stage 10 Production Hardening Summary
+
+- **Completed fixes:**
+  - **Inline Document Preview & Multi-Tab Download (P1):** Replaced cookie-only `<a href>` / `<iframe src>` with authenticated `apiFetchBlob()` carrying `X-Organization-Id` + `X-Requested-With`, narrowed inline `X-Frame-Options: SAMEORIGIN` + CSP sandbox only for allowlisted preview responses, and preserved global `DENY` everywhere else.
+  - **RAG Pool Exhaustion Prevention (P1):** Refactored `stream_conversation_message` (`require_permission_detached`) and `RAGService.stream_answer_events` into 3 short transactions (`TX1a` -> `embed` -> `TX1b` -> upstream LLM stream -> `TX2`), releasing all DB connections before external inference (`pool.checkedout() == 0` under concurrent streams).
+  - **Multi-Tenant pgvector HNSW Recall (P1):** Added savepointed `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` (with `hnsw.ef_search` fallback) in `RAGService.hybrid_search` while keeping tenant ACL and soft-delete filters strict.
+  - **Docker Compose & Runtime Next.js Proxy (P1):** Forwarded storage, S3, SMTP, AI provider, webhook, `RAG_EMBEDDING_DIM=768`, and `FRONTEND_URL` settings to `backend` and `worker` (zero secrets to `frontend`); replaced build-time `rewrites()` with runtime Next.js App Router proxy reading `BACKEND_INTERNAL_URL`.
+  - **Conversation Privacy, Document Scope & RAG Audit (P2):** Enforced creator-private `Conversation.user_id` ownership (`404` + `rag.access_denied` for other tenant members), validated `document_ids` against non-deleted org docs, and emitted privacy-safe `rag.*` audit events.
+  - **Large OOXML Archive Validation (P2):** Removed the 10 MB skip via seekable streaming ZIP validation (`validate_ooxml_archive` with entry count, entry/total uncompressed size, ratio, symlink, and traversal guards) in upload ingestion and OOXML parsing.
+  - **Genuine Cloud SSE Streaming, Embedding Dim Check & Outbox Webhooks (P2):** Implemented genuine SSE streaming for Gemini & OpenAI (`httpx.MockTransport`-tested), enforced `RAG_EMBEDDING_DIM == 768` across settings/providers/workers, moved `deliver_webhook` out of DB transactions onto `processing_jobs` with SSRF + idempotency + retry handling, fixed `list_document_types` RLS pre-select commit bug, applied calibrated confidence only when a fitted `EvalRun` exists, and added Settings Custom Document Types & AI Ops Gold Example UI controls.
+- **Migration changes:** None (existing `0001`–`0005` schema already includes required indexes and `vector(768)` columns).
+- **Local Verification Results (Disposable PostgreSQL 18 + pgvector/CI next):**
+  - Backend: `ruff check` & `ruff format --check` (`99` files), `mypy` (`85` source files), `pip-audit` (`0` vulnerabilities), Alembic `upgrade` / `downgrade -1` / `upgrade` as `docucentral_migrator`, `pytest -v` (`39/39` passed, `0` warnings). Note: Windows local PostgreSQL 18 lacked `vector.control`, exercising the `embedding_arr` fallback path; real `pgvector/pgvector:pg18` HNSW `iterative_scan` runs in GitHub CI.
+  - Frontend: `eslint`, `tsc --noEmit`, Vitest (`5` files, `14/14` passed), `next build`, Playwright Chromium E2E (`1 passed (11.3s)` including inline Blob preview, authenticated download, custom document type creation, and multi-tab org isolation), and `docker compose config --quiet`.
+- **Outstanding External Integration Dependencies (Not executed without live credentials/services):**
+  - Live `EMAIL_PROVIDER=smtp`, `STORAGE_BACKEND=s3`, `AI_PROVIDER=ollama` / `gemini` / `openai` end-to-end smoke checks remain ready at config/runtime level and are verified locally via mocked adapters (`ConsoleEmailProvider`, `LocalStorageBackend` / mocked S3 tests, `httpx.MockTransport` SSE tests).

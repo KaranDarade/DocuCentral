@@ -2,7 +2,9 @@
 
 import io
 import uuid
+import zipfile
 
+import pytest
 from docx import Document as DocxDocument
 from httpx import AsyncClient
 from openpyxl import Workbook
@@ -11,6 +13,7 @@ from pptx import Presentation
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.exceptions import UnsupportedMediaTypeError
 from app.parsing.pipeline import parse_document_bytes
 from app.parsing.worker_handler import handle_parse_document
 from app.processing.worker import JobWorker
@@ -162,3 +165,31 @@ async def test_worker_parse_document_persists_pages_and_enqueues_downstream(
             .all()
         )
         assert list(job_types) == ["classify_extract", "index_document", "parse_document"]
+
+
+def test_parse_ooxml_rejects_archive_bomb_and_traversal() -> None:
+    bomb = io.BytesIO()
+    with zipfile.ZipFile(bomb, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("xl/workbook.xml", "<workbook/>")
+        zf.writestr("xl/sharedStrings.xml", b"0" * (4 * 1024 * 1024))
+
+    with pytest.raises(UnsupportedMediaTypeError):
+        parse_document_bytes(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            bomb.getvalue(),
+            enable_ocr=False,
+        )
+
+    trav = io.BytesIO()
+    with zipfile.ZipFile(trav, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("ppt/presentation.xml", "<p/>")
+        zf.writestr("../escape.txt", "bad")
+
+    with pytest.raises(UnsupportedMediaTypeError):
+        parse_document_bytes(
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            trav.getvalue(),
+            enable_ocr=False,
+        )

@@ -7,6 +7,7 @@ import sys
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from httpx import AsyncClient
@@ -213,19 +214,26 @@ async def test_standalone_worker_subprocess_processes_uploaded_invoice(
 
         async with admin_session_factory() as db:
             await set_tenant_context(db, uuid.UUID(org_id))
-            jobs = (
-                (
-                    await db.execute(
-                        text(
-                            "SELECT job_type, status::text, last_error "
-                            "FROM public.processing_jobs WHERE document_id = :d ORDER BY job_type"
-                        ),
-                        {"d": doc_id},
+            jobs: list[Any] = []
+            for _ in range(25):
+                jobs = list(
+                    (
+                        await db.execute(
+                            text(
+                                "SELECT job_type, status::text, last_error "
+                                "FROM public.processing_jobs WHERE document_id = :d "
+                                "ORDER BY job_type"
+                            ),
+                            {"d": doc_id},
+                        )
                     )
+                    .mappings()
+                    .all()
                 )
-                .mappings()
-                .all()
-            )
+                await db.rollback()
+                if len(jobs) == 3 and all(r["status"] == "completed" for r in jobs):
+                    break
+                await asyncio.sleep(0.2)
             assert [(r["job_type"], r["status"], r["last_error"]) for r in jobs] == [
                 ("classify_extract", "completed", None),
                 ("index_document", "completed", None),
