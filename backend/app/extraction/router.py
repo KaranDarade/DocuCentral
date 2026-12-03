@@ -31,7 +31,6 @@ async def list_document_types(
     db: AsyncSession = Depends(get_db),
 ) -> list[DocumentTypeResponse]:
     await ensure_default_document_types(db, ctx.organization.id)
-    await db.commit()
     rows = (
         (
             await db.execute(
@@ -43,7 +42,9 @@ async def list_document_types(
         .scalars()
         .all()
     )
-    return [DocumentTypeResponse.model_validate(r) for r in rows]
+    out = [DocumentTypeResponse.model_validate(r) for r in rows]
+    await db.commit()
+    return out
 
 
 @router.post(

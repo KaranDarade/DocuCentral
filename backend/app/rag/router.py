@@ -2,14 +2,20 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.providers import get_ai_provider
+from app.audit.service import AuditService
 from app.auth.schemas import MessageResponse
 from app.core.config import Settings, get_settings
-from app.core.dependencies import OrgContext, get_db, require_permission
+from app.core.dependencies import (
+    OrgContext,
+    get_db,
+    require_permission,
+    require_permission_detached,
+)
 from app.organizations.permissions import Permission
 from app.rag.schemas import (
     AskMessageRequest,
@@ -40,6 +46,20 @@ async def search_knowledge_base(
         document_ids=payload.document_ids,
         top_k=payload.top_k,
     )
+    await AuditService.record(
+        db,
+        organization_id=ctx.organization.id,
+        actor_user_id=ctx.user.id,
+        action="rag.search",
+        resource_type="rag_search",
+        metadata={
+            "top_k": payload.top_k,
+            "has_document_filter": bool(payload.document_ids),
+            "document_count": len(payload.document_ids or []),
+            "result_count": len(hits),
+        },
+    )
+    await db.commit()
     return [
         SearchHitResponse(
             chunk_id=h.chunk_id,
@@ -58,7 +78,9 @@ async def list_conversations(
     ctx: OrgContext = Depends(require_permission(Permission.DOCUMENTS_READ)),
     db: AsyncSession = Depends(get_db),
 ) -> list[ConversationResponse]:
-    rows = await RAGService.list_conversations(db, organization_id=ctx.organization.id)
+    rows = await RAGService.list_conversations(
+        db, organization_id=ctx.organization.id, user_id=ctx.user.id
+    )
     return [ConversationResponse.model_validate(c) for c in rows]
 
 
@@ -89,7 +111,10 @@ async def get_conversation(
     db: AsyncSession = Depends(get_db),
 ) -> ConversationDetailResponse:
     conv, msgs = await RAGService.get_conversation_with_messages(
-        db, organization_id=ctx.organization.id, conversation_id=conversation_id
+        db,
+        organization_id=ctx.organization.id,
+        user_id=ctx.user.id,
+        conversation_id=conversation_id,
     )
     base = ConversationResponse.model_validate(conv).model_dump()
     return ConversationDetailResponse(
@@ -104,11 +129,12 @@ async def delete_conversation(
     ctx: OrgContext = Depends(require_permission(Permission.DOCUMENTS_READ)),
     db: AsyncSession = Depends(get_db),
 ) -> MessageResponse:
-    conv, _ = await RAGService.get_conversation_with_messages(
-        db, organization_id=ctx.organization.id, conversation_id=conversation_id
+    await RAGService.delete_conversation(
+        db,
+        organization_id=ctx.organization.id,
+        user_id=ctx.user.id,
+        conversation_id=conversation_id,
     )
-    await db.delete(conv)
-    await db.commit()
     return MessageResponse(message="Conversation deleted.")
 
 
@@ -116,17 +142,34 @@ async def delete_conversation(
 async def stream_conversation_message(
     conversation_id: UUID,
     payload: AskMessageRequest,
-    ctx: OrgContext = Depends(require_permission(Permission.DOCUMENTS_READ)),
-    db: AsyncSession = Depends(get_db),
+    request: Request,
+    ctx: OrgContext = Depends(require_permission_detached(Permission.DOCUMENTS_READ)),
     settings: Settings = Depends(get_settings),
 ) -> StreamingResponse:
-    # Verify conversation exists before starting stream
-    await RAGService.get_conversation_with_messages(
-        db, organization_id=ctx.organization.id, conversation_id=conversation_id
-    )
+    session_factory = request.app.state.db.session_factory
+    # Validate conversation & document ownership eagerly before starting the SSE stream
+    async with session_factory() as db:
+        from app.core.database import set_tenant_context
+
+        await set_tenant_context(db, ctx.organization.id)
+        conv, _ = await RAGService.get_conversation_with_messages(
+            db,
+            organization_id=ctx.organization.id,
+            user_id=ctx.user.id,
+            conversation_id=conversation_id,
+        )
+        if conv.document_ids:
+            await RAGService.validate_document_scope(
+                db,
+                organization_id=ctx.organization.id,
+                document_ids=[UUID(d) for d in conv.document_ids],
+            )
+        await db.commit()
+
     events = RAGService.stream_answer_events(
-        db,
+        session_factory,
         organization_id=ctx.organization.id,
+        user_id=ctx.user.id,
         conversation_id=conversation_id,
         question=payload.content,
         ai_provider=get_ai_provider(settings),

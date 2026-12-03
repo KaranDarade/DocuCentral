@@ -69,6 +69,12 @@ async def handle_index_document(
         return
 
     embeddings = await ai_provider.embed_texts([c.content for c in chunks])
+    expected_dim = 768
+    for vec in embeddings:
+        if len(vec) != expected_dim:
+            raise NonRetryableJobError(
+                f"Embedding dimension mismatch: expected {expected_dim}, got {len(vec)}."
+            )
 
     async with session_factory() as db:
         await set_tenant_context(db, job.organization_id)

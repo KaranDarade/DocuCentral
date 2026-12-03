@@ -1,21 +1,34 @@
 """Hybrid search (dense + FTS Reciprocal Rank Fusion) and streaming RAG chat service."""
 
+import asyncio
+import contextlib
 import json
 import math
+import time
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+import structlog
 from sqlalchemy import desc, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.ai.providers import AIProvider
+from app.ai.providers import AIProvider, AIProviderError
+from app.audit.service import AuditService
 from app.auth.models import User
+from app.core.database import set_tenant_context
 from app.core.exceptions import NotFoundError
 from app.extraction.models import AIRun
 from app.rag.models import Conversation, ConversationMessage
 from app.rag.worker_handler import _vector_literal, has_pgvector_extension
+
+logger = structlog.get_logger("docucentral.rag")
+
+RAG_VECTOR_DIM = 768
 
 
 @dataclass(frozen=True)
@@ -35,8 +48,51 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
+async def _configure_hnsw_scan(db: AsyncSession) -> None:
+    """Enable pgvector iterative HNSW scanning (pgvector >= 0.8), else raise ef_search."""
+    iterative_applied = False
+    with contextlib.suppress(SQLAlchemyError):
+        async with db.begin_nested():
+            await db.execute(text("SET LOCAL hnsw.iterative_scan = 'relaxed_order'"))
+            iterative_applied = True
+    with contextlib.suppress(SQLAlchemyError):
+        async with db.begin_nested():
+            target_ef = 80 if iterative_applied else 160
+            await db.execute(text(f"SET LOCAL hnsw.ef_search = {target_ef}"))
+
+
 class RAGService:
     """Hybrid pgvector + PostgreSQL FTS retrieval and grounded citation synthesis."""
+
+    @staticmethod
+    async def validate_document_scope(
+        db: AsyncSession,
+        *,
+        organization_id: UUID,
+        document_ids: list[UUID],
+    ) -> list[UUID]:
+        """Ensure every requested document_id belongs to organization_id and is not deleted."""
+        if not document_ids:
+            return []
+        unique_ids = list(dict.fromkeys(document_ids))
+        found_ids: list[UUID] = list(
+            (
+                await db.execute(
+                    text(
+                        "SELECT id FROM public.documents "
+                        "WHERE organization_id = :org_id "
+                        "  AND deleted_at IS NULL "
+                        "  AND id = ANY(:doc_ids)"
+                    ),
+                    {"org_id": organization_id, "doc_ids": unique_ids},
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if len(found_ids) != len(unique_ids):
+            raise NotFoundError("One or more referenced documents were not found.")
+        return unique_ids
 
     @staticmethod
     async def hybrid_search(
@@ -47,9 +103,26 @@ class RAGService:
         ai_provider: AIProvider,
         document_ids: list[UUID] | None = None,
         top_k: int = 6,
+        query_embedding: list[float] | None = None,
+        validate_scope: bool = True,
     ) -> list[RetrievedChunk]:
-        q_vecs = await ai_provider.embed_texts([query])
-        q_vec = q_vecs[0] if q_vecs else []
+        if validate_scope and document_ids:
+            document_ids = await RAGService.validate_document_scope(
+                db, organization_id=organization_id, document_ids=document_ids
+            )
+
+        if query_embedding is None:
+            q_vecs = await ai_provider.embed_texts([query])
+            q_vec = q_vecs[0] if q_vecs else []
+        else:
+            q_vec = query_embedding
+
+        if q_vec and len(q_vec) != RAG_VECTOR_DIM:
+            raise AIProviderError(
+                f"Query embedding returned {len(q_vec)} dimensions; "
+                f"schema requires {RAG_VECTOR_DIM}."
+            )
+
         pgvec = await has_pgvector_extension(db)
         has_filter = bool(document_ids)
         params: dict[str, Any] = {
@@ -88,9 +161,10 @@ class RAGService:
             .all()
         )
 
-        # 2. Dense vector similarity
+        # 2. Dense vector similarity (tenant-isolated HNSW + iterative_scan when available)
         dense_rows: list[dict[str, Any]] = []
         if pgvec and q_vec:
+            await _configure_hnsw_scan(db)
             vec_params = {**params, "qvec": _vector_literal(q_vec)}
             dense_rows = [
                 dict(r)
@@ -131,7 +205,7 @@ class RAGService:
                               AND d.deleted_at IS NULL
                               AND c.embedding_arr IS NOT NULL
                               AND (:has_filter = false OR c.document_id = ANY(:doc_ids))
-                            LIMIT 500
+                            LIMIT 5000
                             """
                         ),
                         params,
@@ -198,29 +272,51 @@ class RAGService:
         title: str,
         document_ids: list[UUID],
     ) -> Conversation:
+        unique_docs = await RAGService.validate_document_scope(
+            db, organization_id=organization_id, document_ids=document_ids
+        )
         conv = Conversation(
             organization_id=organization_id,
             user_id=user.id,
             title=title.strip(),
-            document_ids=[str(d) for d in document_ids],
+            document_ids=[str(d) for d in unique_docs],
         )
         db.add(conv)
+        await db.flush()
+        await AuditService.record(
+            db,
+            organization_id=organization_id,
+            actor_user_id=user.id,
+            action="rag.conversation_created",
+            resource_type="conversation",
+            resource_id=str(conv.id),
+            metadata={"document_count": len(unique_docs)},
+        )
         await db.commit()
         return conv
 
     @staticmethod
-    async def list_conversations(db: AsyncSession, *, organization_id: UUID) -> list[Conversation]:
+    async def list_conversations(
+        db: AsyncSession, *, organization_id: UUID, user_id: UUID
+    ) -> list[Conversation]:
         stmt = (
             select(Conversation)
-            .where(Conversation.organization_id == organization_id)
+            .where(
+                Conversation.organization_id == organization_id,
+                Conversation.user_id == user_id,
+            )
             .order_by(desc(Conversation.updated_at))
         )
         return list((await db.execute(stmt)).scalars().all())
 
     @staticmethod
-    async def get_conversation_with_messages(
-        db: AsyncSession, *, organization_id: UUID, conversation_id: UUID
-    ) -> tuple[Conversation, list[ConversationMessage]]:
+    async def _require_owned_conversation(
+        db: AsyncSession,
+        *,
+        organization_id: UUID,
+        user_id: UUID,
+        conversation_id: UUID,
+    ) -> Conversation:
         conv = (
             await db.execute(
                 select(Conversation).where(
@@ -231,6 +327,34 @@ class RAGService:
         ).scalar_one_or_none()
         if conv is None:
             raise NotFoundError("Conversation not found.")
+        if conv.user_id != user_id:
+            await AuditService.record(
+                db,
+                organization_id=organization_id,
+                actor_user_id=user_id,
+                action="rag.access_denied",
+                resource_type="conversation",
+                resource_id=str(conversation_id),
+                metadata={"reason": "not_conversation_owner"},
+            )
+            await db.commit()
+            raise NotFoundError("Conversation not found.")
+        return conv
+
+    @staticmethod
+    async def get_conversation_with_messages(
+        db: AsyncSession,
+        *,
+        organization_id: UUID,
+        user_id: UUID,
+        conversation_id: UUID,
+    ) -> tuple[Conversation, list[ConversationMessage]]:
+        conv = await RAGService._require_owned_conversation(
+            db,
+            organization_id=organization_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+        )
         msgs = list(
             (
                 await db.execute(
@@ -248,45 +372,95 @@ class RAGService:
         return conv, msgs
 
     @staticmethod
-    async def stream_answer_events(
+    async def delete_conversation(
         db: AsyncSession,
         *,
         organization_id: UUID,
+        user_id: UUID,
+        conversation_id: UUID,
+    ) -> None:
+        conv = await RAGService._require_owned_conversation(
+            db,
+            organization_id=organization_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+        )
+        await AuditService.record(
+            db,
+            organization_id=organization_id,
+            actor_user_id=user_id,
+            action="rag.conversation_deleted",
+            resource_type="conversation",
+            resource_id=str(conv.id),
+        )
+        await db.delete(conv)
+        await db.commit()
+
+    @staticmethod
+    async def stream_answer_events(
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        organization_id: UUID,
+        user_id: UUID,
         conversation_id: UUID,
         question: str,
         ai_provider: AIProvider,
         top_k: int = 5,
+        assistant_message_id: UUID | None = None,
     ) -> AsyncIterator[str]:
-        conv = (
-            await db.execute(
-                select(Conversation).where(
-                    Conversation.id == conversation_id,
-                    Conversation.organization_id == organization_id,
-                )
+        """Execute 3-phase SSE stream without holding DB connections across LLM generation."""
+        # Phase 1a (Short DB TX): validate ownership, persist user message, audit submission
+        async with session_factory() as db:
+            await set_tenant_context(db, organization_id)
+            conv = await RAGService._require_owned_conversation(
+                db,
+                organization_id=organization_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
             )
-        ).scalar_one_or_none()
-        if conv is None:
-            raise NotFoundError("Conversation not found.")
+            doc_ids = [UUID(d) for d in conv.document_ids] if conv.document_ids else None
+            if doc_ids:
+                doc_ids = await RAGService.validate_document_scope(
+                    db, organization_id=organization_id, document_ids=doc_ids
+                )
+            user_msg = ConversationMessage(
+                organization_id=organization_id,
+                conversation_id=conv.id,
+                role="user",
+                content=question.strip(),
+                citations=[],
+            )
+            db.add(user_msg)
+            await AuditService.record(
+                db,
+                organization_id=organization_id,
+                actor_user_id=user_id,
+                action="rag.message_submitted",
+                resource_type="conversation",
+                resource_id=str(conv.id),
+                metadata={"top_k": top_k, "has_document_scope": bool(doc_ids)},
+            )
+            await db.commit()
 
-        doc_ids = [UUID(d) for d in conv.document_ids] if conv.document_ids else None
-        user_msg = ConversationMessage(
-            organization_id=organization_id,
-            conversation_id=conv.id,
-            role="user",
-            content=question.strip(),
-            citations=[],
-        )
-        db.add(user_msg)
-        await db.flush()
+        # Embedding step outside any DB connection
+        q_vecs = await ai_provider.embed_texts([question])
+        q_vec = q_vecs[0] if q_vecs else []
 
-        hits = await RAGService.hybrid_search(
-            db,
-            organization_id=organization_id,
-            query=question,
-            ai_provider=ai_provider,
-            document_ids=doc_ids,
-            top_k=top_k,
-        )
+        # Phase 1b (Short DB TX): hybrid FTS + HNSW vector search, then release connection
+        async with session_factory() as db:
+            await set_tenant_context(db, organization_id)
+            hits = await RAGService.hybrid_search(
+                db,
+                organization_id=organization_id,
+                query=question,
+                ai_provider=ai_provider,
+                document_ids=doc_ids,
+                top_k=top_k,
+                query_embedding=q_vec,
+                validate_scope=False,
+            )
+            await db.commit()
+
         citations_payload = [
             {
                 "index": i,
@@ -310,40 +484,111 @@ class RAGService:
         )
         user_prompt = f"Sources:\n{context_lines}\n\nQuestion: {question.strip()}"
 
+        # Network Phase: zero DB connections held while streaming tokens
         chunks_text: list[str] = []
-        async for delta in ai_provider.generate_stream(
-            system_prompt=system_prompt, user_prompt=user_prompt
-        ):
-            chunks_text.append(delta)
-            yield f"event: chunk\ndata: {json.dumps({'delta': delta})}\n\n"
+        usage_out: dict[str, int] = {}
+        t0 = time.perf_counter()
+        stream_status = "completed"
+        stream_error: str | None = None
+        msg_id = assistant_message_id or uuid.uuid4()
 
-        full_answer = "".join(chunks_text).strip()
-        assistant_msg = ConversationMessage(
-            organization_id=organization_id,
-            conversation_id=conv.id,
-            role="assistant",
-            content=full_answer,
-            citations=citations_payload,
-            prompt_tokens=max(1, len(user_prompt) // 4),
-            completion_tokens=max(1, len(full_answer) // 4),
-        )
-        db.add(assistant_msg)
-        db.add(
-            AIRun(
-                organization_id=organization_id,
-                document_id=hits[0].document_id if hits else None,
-                task_type="rag",
+        try:
+            stream_fn = getattr(ai_provider, "stream_with_usage", None)
+            if callable(stream_fn):
+                iterator = stream_fn(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    usage_out=usage_out,
+                )
+            else:
+                iterator = ai_provider.generate_stream(
+                    system_prompt=system_prompt, user_prompt=user_prompt
+                )
+            async for delta in iterator:
+                chunks_text.append(delta)
+                yield f"event: chunk\ndata: {json.dumps({'delta': delta})}\n\n"
+        except asyncio.CancelledError:
+            stream_status = "cancelled"
+            stream_error = "Client disconnected during stream."
+            raise
+        except Exception as exc:
+            stream_status = "failed"
+            stream_error = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "rag_stream_failed",
+                conversation_id=str(conversation_id),
                 provider=ai_provider.provider_name,
-                model_name=ai_provider.model_name,
-                status="completed",
-                prompt_tokens=assistant_msg.prompt_tokens,
-                completion_tokens=assistant_msg.completion_tokens,
-                latency_ms=10,
-                raw_response_json={"citation_count": len(citations_payload)},
+                error=stream_error[:300],
             )
-        )
-        await db.commit()
+            err_payload = json.dumps({"message": "Upstream model generation failed."})
+            yield f"event: error\ndata: {err_payload}\n\n"
+            return
+        finally:
+            full_answer = "".join(chunks_text).strip()
+            latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
+            prompt_tokens = usage_out.get("prompt_tokens", max(1, len(user_prompt) // 4))
+            completion_tokens = usage_out.get(
+                "completion_tokens", max(1, len(full_answer) // 4) if full_answer else 0
+            )
 
-        done_data = json.dumps({"message_id": str(assistant_msg.id), "content": full_answer})
+            async def _persist_outcome() -> None:
+                async with session_factory() as db:
+                    await set_tenant_context(db, organization_id)
+                    still_owned = (
+                        await db.execute(
+                            select(Conversation.id).where(
+                                Conversation.id == conversation_id,
+                                Conversation.organization_id == organization_id,
+                                Conversation.user_id == user_id,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if still_owned is None:
+                        return
+                    if stream_status == "completed" or full_answer:
+                        answer_body = (
+                            full_answer
+                            if stream_status == "completed"
+                            else f"{full_answer} [cancelled]"
+                        )
+                        stmt = (
+                            pg_insert(ConversationMessage)
+                            .values(
+                                id=msg_id,
+                                organization_id=organization_id,
+                                conversation_id=conversation_id,
+                                role="assistant",
+                                content=answer_body,
+                                citations=citations_payload,
+                                prompt_tokens=prompt_tokens,
+                                completion_tokens=completion_tokens,
+                            )
+                            .on_conflict_do_nothing(index_elements=["id"])
+                        )
+                        await db.execute(stmt)
+                    db.add(
+                        AIRun(
+                            organization_id=organization_id,
+                            document_id=hits[0].document_id if hits else None,
+                            task_type="rag",
+                            provider=ai_provider.provider_name,
+                            model_name=ai_provider.model_name,
+                            status=stream_status,
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            latency_ms=latency_ms,
+                            raw_response_json={"citation_count": len(citations_payload)},
+                            error_message=stream_error[:1000] if stream_error else None,
+                        )
+                    )
+                    await db.commit()
+
+            if stream_status == "cancelled":
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(_persist_outcome())
+            else:
+                await _persist_outcome()
+
+        done_data = json.dumps({"message_id": str(msg_id), "content": "".join(chunks_text).strip()})
         yield f"event: citations\ndata: {json.dumps({'citations': citations_payload})}\n\n"
         yield f"event: done\ndata: {done_data}\n\n"

@@ -424,6 +424,7 @@ async def run_worker_forever(
         from app.extraction.worker_handler import handle_classify_extract
         from app.parsing.worker_handler import handle_parse_document
         from app.rag.worker_handler import handle_index_document
+        from app.workflows.service import WorkflowService
 
         ai_provider = get_ai_provider(cfg)
         worker.register_handler(
@@ -440,6 +441,12 @@ async def run_worker_forever(
             "index_document",
             lambda job: handle_index_document(
                 job, session_factory=factory, ai_provider=ai_provider
+            ),
+        )
+        worker.register_handler(
+            "deliver_webhook",
+            lambda job: WorkflowService.execute_webhook_delivery_job(
+                job, session_factory=factory, settings=cfg
             ),
         )
     logger.info(

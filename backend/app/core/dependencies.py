@@ -115,3 +115,29 @@ def require_permission(
         return ctx
 
     return _check
+
+
+def require_permission_detached(
+    permission: Permission,
+) -> Callable[[Request, str | None, Settings], Awaitable[OrgContext]]:
+    """Verify session, org membership, and permission using a short-lived DB session.
+
+    Closes and returns the DB connection immediately so streaming routes do not hold a
+    pooled PostgreSQL connection open across long-running SSE responses.
+    """
+
+    async def _check(
+        request: Request,
+        x_organization_id: str | None = Header(default=None, alias="X-Organization-Id"),
+        settings: Settings = Depends(get_settings),
+    ) -> OrgContext:
+        db_manager = request.app.state.db
+        async with db_manager.session_factory() as db:
+            auth = await get_auth_context(request=request, db=db, settings=settings)
+            ctx = await get_current_org(auth=auth, db=db, x_organization_id=x_organization_id)
+            if not has_permission(ctx.membership.role, permission):
+                raise ForbiddenError("You do not have permission to perform this action.")
+            await db.commit()
+            return ctx
+
+    return _check

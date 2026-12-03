@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -88,6 +88,37 @@ class Settings(BaseSettings):
     extraction_review_confidence_threshold: float = 0.80
     rag_embedding_dim: int = 768
     webhook_allow_private_ips: bool = False
+
+    @model_validator(mode="after")
+    def _validate_provider_requirements(self) -> "Settings":
+        if self.rag_embedding_dim != 768:
+            raise ValueError(
+                "RAG_EMBEDDING_DIM must be 768 to match the database vector(768) schema."
+            )
+
+        storage = self.storage_backend.lower().strip()
+        if storage not in {"local", "s3"}:
+            raise ValueError(f"Unsupported STORAGE_BACKEND: {self.storage_backend!r}.")
+        if storage == "s3" and not (self.s3_bucket and self.s3_bucket.strip()):
+            raise ValueError("S3_BUCKET is required when STORAGE_BACKEND=s3.")
+
+        email = self.email_provider.lower().strip()
+        if email not in {"console", "smtp"}:
+            raise ValueError(f"Unsupported EMAIL_PROVIDER: {self.email_provider!r}.")
+        if email == "smtp" and not (self.smtp_host and self.smtp_host.strip()):
+            raise ValueError("SMTP_HOST is required when EMAIL_PROVIDER=smtp.")
+
+        ai = self.ai_provider.lower().strip()
+        if ai not in {"deterministic", "ollama", "gemini", "openai"}:
+            raise ValueError(f"Unsupported AI_PROVIDER: {self.ai_provider!r}.")
+        if ai == "gemini" and not (self.gemini_api_key and self.gemini_api_key.strip()):
+            raise ValueError("GEMINI_API_KEY is required when AI_PROVIDER=gemini.")
+        if ai == "openai" and not (self.openai_api_key and self.openai_api_key.strip()):
+            raise ValueError("OPENAI_API_KEY is required when AI_PROVIDER=openai.")
+        if ai == "ollama" and not self.ollama_base_url.strip():
+            raise ValueError("OLLAMA_BASE_URL is required when AI_PROVIDER=ollama.")
+
+        return self
 
 
 @lru_cache

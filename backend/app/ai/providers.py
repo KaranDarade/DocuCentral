@@ -220,6 +220,18 @@ class DeterministicAIProvider:
         system_prompt: str,
         user_prompt: str,
     ) -> AsyncIterator[str]:
+        async for delta in self.stream_with_usage(
+            system_prompt=system_prompt, user_prompt=user_prompt
+        ):
+            yield delta
+
+    async def stream_with_usage(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        usage_out: dict[str, int] | None = None,
+    ) -> AsyncIterator[str]:
         _ = system_prompt
         # Synthesize grounded summary referencing citation tags when present in user prompt
         cites = re.findall(r"\[C(\d+)\]\s*([^\n]+)", user_prompt)
@@ -231,6 +243,9 @@ class DeterministicAIProvider:
             )
         else:
             answer = "No matching indexed passages were found for this question in the workspace."
+        if usage_out is not None:
+            usage_out["prompt_tokens"] = max(1, len(user_prompt) // 4)
+            usage_out["completion_tokens"] = max(1, len(answer) // 4)
         for token in answer.split(" "):
             yield token + " "
 
@@ -238,15 +253,27 @@ class DeterministicAIProvider:
         return [_deterministic_embed(t, self.embed_dim) for t in texts]
 
 
+def _validate_embed_dims(vectors: list[list[float]], expected_dim: int, provider: str) -> None:
+    for vec in vectors:
+        if len(vec) != expected_dim:
+            raise AIProviderError(
+                f"{provider} embedding returned {len(vec)} dimensions; "
+                f"schema requires {expected_dim}."
+            )
+
+
 class OllamaAIProvider:
     """Local Ollama REST client using qwen3 / nomic-embed-text."""
 
     provider_name = "ollama"
 
-    def __init__(self, *, base_url: str, chat_model: str, embed_model: str) -> None:
+    def __init__(
+        self, *, base_url: str, chat_model: str, embed_model: str, embed_dim: int = 768
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model_name = chat_model
         self.embed_model = embed_model
+        self.embed_dim = embed_dim
 
     async def generate_json(
         self,
@@ -288,6 +315,18 @@ class OllamaAIProvider:
         system_prompt: str,
         user_prompt: str,
     ) -> AsyncIterator[str]:
+        async for delta in self.stream_with_usage(
+            system_prompt=system_prompt, user_prompt=user_prompt
+        ):
+            yield delta
+
+    async def stream_with_usage(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        usage_out: dict[str, int] | None = None,
+    ) -> AsyncIterator[str]:
         payload = {
             "model": self.model_name,
             "stream": True,
@@ -307,6 +346,9 @@ class OllamaAIProvider:
                 if not line:
                     continue
                 data = json.loads(line)
+                if usage_out is not None and data.get("done"):
+                    usage_out["prompt_tokens"] = int(data.get("prompt_eval_count", 0))
+                    usage_out["completion_tokens"] = int(data.get("eval_count", 0))
                 delta = data.get("message", {}).get("content")
                 if delta:
                     yield str(delta)
@@ -322,7 +364,9 @@ class OllamaAIProvider:
             if resp.status_code >= 400:
                 raise AIProviderError(f"Ollama embed error {resp.status_code}: {resp.text[:300]}")
             data = resp.json()
-        return [[float(x) for x in vec] for vec in data["embeddings"]]
+        vectors = [[float(x) for x in vec] for vec in data["embeddings"]]
+        _validate_embed_dims(vectors, self.embed_dim, self.provider_name)
+        return vectors
 
 
 class GeminiAIProvider:
@@ -383,13 +427,71 @@ class GeminiAIProvider:
         system_prompt: str,
         user_prompt: str,
     ) -> AsyncIterator[str]:
-        res = await self.generate_json(
-            system_prompt=system_prompt + "\nReturn JSON with a single string field 'answer'.",
-            user_prompt=user_prompt,
+        async for delta in self.stream_with_usage(
+            system_prompt=system_prompt, user_prompt=user_prompt
+        ):
+            yield delta
+
+    async def stream_with_usage(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        usage_out: dict[str, int] | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> AsyncIterator[str]:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model_name}:streamGenerateContent"
         )
-        answer = str(res.data.get("answer") or res.raw_text)
-        for chunk in answer.split(" "):
-            yield chunk + " "
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {"temperature": 0.2},
+        }
+
+        async def _consume(http: httpx.AsyncClient) -> AsyncIterator[str]:
+            async with http.stream(
+                "POST",
+                url,
+                params={"key": self.api_key, "alt": "sse"},
+                json=payload,
+            ) as resp:
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                    raise AIProviderError(f"Gemini stream error {resp.status_code}: {err_body}")
+                async for line in resp.aiter_lines():
+                    stripped = line.strip()
+                    if not stripped or not stripped.startswith("data:"):
+                        continue
+                    data_str = stripped[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk_obj = json.loads(data_str)
+                    except json.JSONDecodeError as exc:
+                        raise AIProviderError("Malformed Gemini SSE JSON chunk.") from exc
+                    if isinstance(chunk_obj, dict) and chunk_obj.get("error"):
+                        raise AIProviderError(f"Gemini stream failed: {chunk_obj['error']}")
+                    usage = chunk_obj.get("usageMetadata")
+                    if usage_out is not None and isinstance(usage, dict):
+                        usage_out["prompt_tokens"] = int(usage.get("promptTokenCount", 0))
+                        usage_out["completion_tokens"] = int(usage.get("candidatesTokenCount", 0))
+                    candidates = chunk_obj.get("candidates") or []
+                    if candidates:
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        for part in parts:
+                            txt = part.get("text") if isinstance(part, dict) else None
+                            if txt:
+                                yield str(txt)
+
+        if client is not None:
+            async for delta in _consume(client):
+                yield delta
+        else:
+            async with httpx.AsyncClient(timeout=120.0) as owned_client:
+                async for delta in _consume(owned_client):
+                    yield delta
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -409,6 +511,7 @@ class GeminiAIProvider:
                 if resp.status_code >= 400:
                     raise AIProviderError(f"Gemini embed error {resp.status_code}")
                 out.append([float(v) for v in resp.json()["embedding"]["values"]])
+        _validate_embed_dims(out, self.embed_dim, self.provider_name)
         return out
 
 
@@ -417,9 +520,10 @@ class OpenAIProvider:
 
     provider_name = "openai"
 
-    def __init__(self, *, api_key: str, chat_model: str) -> None:
+    def __init__(self, *, api_key: str, chat_model: str, embed_dim: int = 768) -> None:
         self.api_key = api_key
         self.model_name = chat_model
+        self.embed_dim = embed_dim
 
     async def generate_json(
         self,
@@ -465,13 +569,71 @@ class OpenAIProvider:
         system_prompt: str,
         user_prompt: str,
     ) -> AsyncIterator[str]:
-        res = await self.generate_json(
-            system_prompt=system_prompt + "\nReturn JSON with a single string field 'answer'.",
-            user_prompt=user_prompt,
-        )
-        answer = str(res.data.get("answer") or res.raw_text)
-        for chunk in answer.split(" "):
-            yield chunk + " "
+        async for delta in self.stream_with_usage(
+            system_prompt=system_prompt, user_prompt=user_prompt
+        ):
+            yield delta
+
+    async def stream_with_usage(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        usage_out: dict[str, int] | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> AsyncIterator[str]:
+        payload = {
+            "model": self.model_name,
+            "temperature": 0.2,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+
+        async def _consume(http: httpx.AsyncClient) -> AsyncIterator[str]:
+            async with http.stream(
+                "POST",
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json=payload,
+            ) as resp:
+                if resp.status_code >= 400:
+                    err_body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                    raise AIProviderError(f"OpenAI stream error {resp.status_code}: {err_body}")
+                async for line in resp.aiter_lines():
+                    stripped = line.strip()
+                    if not stripped or not stripped.startswith("data:"):
+                        continue
+                    data_str = stripped[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk_obj = json.loads(data_str)
+                    except json.JSONDecodeError as exc:
+                        raise AIProviderError("Malformed OpenAI SSE JSON chunk.") from exc
+                    if isinstance(chunk_obj, dict) and chunk_obj.get("error"):
+                        raise AIProviderError(f"OpenAI stream failed: {chunk_obj['error']}")
+                    usage = chunk_obj.get("usage")
+                    if usage_out is not None and isinstance(usage, dict):
+                        usage_out["prompt_tokens"] = int(usage.get("prompt_tokens", 0))
+                        usage_out["completion_tokens"] = int(usage.get("completion_tokens", 0))
+                    choices = chunk_obj.get("choices") or []
+                    if choices:
+                        delta = choices[0].get("delta", {})
+                        txt = delta.get("content") if isinstance(delta, dict) else None
+                        if txt:
+                            yield str(txt)
+
+        if client is not None:
+            async for delta in _consume(client):
+                yield delta
+        else:
+            async with httpx.AsyncClient(timeout=120.0) as owned_client:
+                async for delta in _consume(owned_client):
+                    yield delta
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -480,12 +642,18 @@ class OpenAIProvider:
             resp = await client.post(
                 "https://api.openai.com/v1/embeddings",
                 headers={"Authorization": f"Bearer {self.api_key}"},
-                json={"model": "text-embedding-3-small", "input": texts, "dimensions": 768},
+                json={
+                    "model": "text-embedding-3-small",
+                    "input": texts,
+                    "dimensions": self.embed_dim,
+                },
             )
             if resp.status_code >= 400:
                 raise AIProviderError(f"OpenAI embed error {resp.status_code}")
             data = resp.json()["data"]
-        return [[float(v) for v in item["embedding"]] for item in data]
+        vectors = [[float(v) for v in item["embedding"]] for item in data]
+        _validate_embed_dims(vectors, self.embed_dim, self.provider_name)
+        return vectors
 
 
 def get_ai_provider(settings: Settings) -> AIProvider:
@@ -496,6 +664,7 @@ def get_ai_provider(settings: Settings) -> AIProvider:
             base_url=settings.ollama_base_url,
             chat_model=settings.ollama_chat_model,
             embed_model=settings.ollama_embed_model,
+            embed_dim=settings.rag_embedding_dim,
         )
     if kind == "gemini" and settings.gemini_api_key:
         return GeminiAIProvider(
@@ -507,5 +676,6 @@ def get_ai_provider(settings: Settings) -> AIProvider:
         return OpenAIProvider(
             api_key=settings.openai_api_key,
             chat_model=settings.openai_chat_model,
+            embed_dim=settings.rag_embedding_dim,
         )
     return DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)

@@ -3,7 +3,7 @@
 import json
 
 import structlog
-from sqlalchemy import delete, select
+from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai.providers import AIProvider
@@ -11,6 +11,8 @@ from app.audit.service import AuditService
 from app.core.config import Settings
 from app.core.database import set_tenant_context
 from app.documents.models import Document, DocumentPage, DocumentStatus
+from app.eval.metrics import apply_temperature
+from app.eval.models import EvalRun
 from app.extraction.defaults import ensure_default_document_types
 from app.extraction.models import AIRun, DocumentType, ExtractedField, ValidationResult
 from app.extraction.validation_engine import evaluate_validation_rules, normalize_field_value
@@ -187,10 +189,33 @@ async def handle_classify_extract(
             )
         )
 
+        latest_eval = (
+            await db.execute(
+                select(EvalRun)
+                .where(EvalRun.organization_id == doc.organization_id)
+                .order_by(desc(EvalRun.created_at))
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        fitted_temperature: float | None = None
+        if (
+            latest_eval is not None
+            and latest_eval.calibration_count > 0
+            and isinstance(latest_eval.calibration_params, dict)
+        ):
+            raw_temp = latest_eval.calibration_params.get("temperature")
+            if isinstance(raw_temp, (int, float)) and raw_temp > 0:
+                fitted_temperature = float(raw_temp)
+
         field_values: dict[str, str | None] = {}
         low_confidence = False
         cls_conf = float(cls_res.data.get("confidence", 0.5))
-        if cls_conf < settings.extraction_review_confidence_threshold:
+        effective_cls_conf = (
+            apply_temperature(cls_conf, fitted_temperature)
+            if fitted_temperature is not None
+            else cls_conf
+        )
+        if effective_cls_conf < settings.extraction_review_confidence_threshold:
             low_confidence = True
 
         for key in ordered_keys:
@@ -200,12 +225,21 @@ async def handle_classify_extract(
             raw_val = str(raw_val_obj).strip() if raw_val_obj is not None else None
             conf_obj = item.get("confidence", 0.0 if raw_val is None else 0.7)
             raw_conf = float(conf_obj) if isinstance(conf_obj, (int, float, str)) else 0.5
+            cal_conf = (
+                round(apply_temperature(raw_conf, fitted_temperature), 4)
+                if fitted_temperature is not None
+                else None
+            )
             quote_obj = item.get("source_quote")
             quote = str(quote_obj) if quote_obj is not None else None
             ftype = str(spec.get("type", "string"))
             flabel = str(spec.get("label", key.replace("_", " ").title()))
 
-            if raw_val is not None and raw_conf < settings.extraction_review_confidence_threshold:
+            effective_conf = cal_conf if cal_conf is not None else raw_conf
+            if (
+                raw_val is not None
+                and effective_conf < settings.extraction_review_confidence_threshold
+            ):
                 low_confidence = True
 
             field_values[key] = raw_val
@@ -220,7 +254,7 @@ async def handle_classify_extract(
                     raw_value=raw_val,
                     normalized_value=normalize_field_value(raw_val, ftype),
                     raw_confidence=raw_conf,
-                    calibrated_confidence=raw_conf,
+                    calibrated_confidence=cal_conf,
                     source_page=_locate_quote_page(quote, pages),
                     source_quote=quote,
                 )
