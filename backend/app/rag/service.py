@@ -65,6 +65,36 @@ class RAGService:
     """Hybrid pgvector + PostgreSQL FTS retrieval and grounded citation synthesis."""
 
     @staticmethod
+    async def inspect_embedding_inventory(
+        db: AsyncSession, *, organization_id: UUID
+    ) -> list[dict[str, Any]]:
+        """Summarize chunk counts grouped by stamped embedding provider/model/dim."""
+        rows = (
+            (
+                await db.execute(
+                    text(
+                        """
+                        SELECT
+                            COALESCE(c.metadata_json->>'embedding_provider', 'legacy_unstamped')
+                                AS embedding_provider,
+                            COALESCE(c.metadata_json->>'embedding_model', 'unknown')
+                                AS embedding_model,
+                            COUNT(*) AS chunk_count
+                        FROM public.document_chunks AS c
+                        WHERE c.organization_id = :org_id
+                        GROUP BY 1, 2
+                        ORDER BY chunk_count DESC
+                        """
+                    ),
+                    {"org_id": organization_id},
+                )
+            )
+            .mappings()
+            .all()
+        )
+        return [dict(r) for r in rows]
+
+    @staticmethod
     async def validate_document_scope(
         db: AsyncSession,
         *,
@@ -123,6 +153,9 @@ class RAGService:
                 f"schema requires {RAG_VECTOR_DIM}."
             )
 
+        embed_provider = getattr(ai_provider, "embed_provider_name", ai_provider.provider_name)
+        embed_model = getattr(ai_provider, "embed_model_name", ai_provider.model_name)
+
         pgvec = await has_pgvector_extension(db)
         has_filter = bool(document_ids)
         params: dict[str, Any] = {
@@ -131,6 +164,8 @@ class RAGService:
             "lim": max(top_k * 3, 12),
             "has_filter": has_filter,
             "doc_ids": document_ids or [],
+            "embed_provider": embed_provider,
+            "embed_model": embed_model,
         }
 
         # 1. Sparse FTS rank
@@ -161,7 +196,7 @@ class RAGService:
             .all()
         )
 
-        # 2. Dense vector similarity (tenant-isolated HNSW + iterative_scan when available)
+        # 2. Dense vector similarity (strictly isolated to compatible embedding space)
         dense_rows: list[dict[str, Any]] = []
         if pgvec and q_vec:
             await _configure_hnsw_scan(db)
@@ -180,6 +215,13 @@ class RAGService:
                             WHERE c.organization_id = :org_id
                               AND d.deleted_at IS NULL
                               AND c.embedding IS NOT NULL
+                              AND (
+                                  (c.metadata_json->>'embedding_model') IS NULL
+                                  OR (
+                                      (c.metadata_json->>'embedding_provider') = :embed_provider
+                                      AND (c.metadata_json->>'embedding_model') = :embed_model
+                                  )
+                              )
                               AND (:has_filter = false OR c.document_id = ANY(:doc_ids))
                             ORDER BY c.embedding <=> CAST(:qvec AS vector) ASC
                             LIMIT :lim
@@ -204,6 +246,13 @@ class RAGService:
                             WHERE c.organization_id = :org_id
                               AND d.deleted_at IS NULL
                               AND c.embedding_arr IS NOT NULL
+                              AND (
+                                  (c.metadata_json->>'embedding_model') IS NULL
+                                  OR (
+                                      (c.metadata_json->>'embedding_provider') = :embed_provider
+                                      AND (c.metadata_json->>'embedding_model') = :embed_model
+                                  )
+                              )
                               AND (:has_filter = false OR c.document_id = ANY(:doc_ids))
                             LIMIT 5000
                             """

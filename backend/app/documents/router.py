@@ -3,13 +3,19 @@
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.schemas import MessageResponse
 from app.core.config import Settings, get_settings
-from app.core.dependencies import OrgContext, get_db, require_permission
+from app.core.database import set_tenant_context
+from app.core.dependencies import (
+    OrgContext,
+    get_db,
+    require_permission,
+    require_permission_detached,
+)
 from app.documents.models import DocumentStatus
 from app.documents.schemas import (
     DocumentDetailResponse,
@@ -137,22 +143,30 @@ async def list_document_pages(
 @router.get("/{document_id}/download")
 async def download_document(
     document_id: UUID,
+    request: Request,
     inline: bool = Query(default=False),
     version: int | None = Query(default=None, ge=1),
-    ctx: OrgContext = Depends(require_permission(Permission.DOCUMENTS_READ)),
-    db: AsyncSession = Depends(get_db),
+    ctx: OrgContext = Depends(require_permission_detached(Permission.DOCUMENTS_READ)),
     settings: Settings = Depends(get_settings),
 ) -> StreamingResponse:
-    doc, ver = await DocumentService.get_download_target(
-        db,
-        organization_id=ctx.organization.id,
-        document_id=document_id,
-        version_number=version,
-    )
-    storage = get_storage_backend(settings)
-    stream = storage.open_stream(ver.storage_key)
+    session_factory = request.app.state.db.session_factory
+    async with session_factory() as db:
+        await set_tenant_context(db, ctx.organization.id)
+        doc, ver = await DocumentService.get_download_target(
+            db,
+            organization_id=ctx.organization.id,
+            document_id=document_id,
+            version_number=version,
+        )
+        storage_key = ver.storage_key
+        mime_type = ver.mime_type
+        original_filename = doc.original_filename
+        await db.commit()
 
-    inline_allowed = inline and ver.mime_type in {
+    storage = get_storage_backend(settings)
+    stream = storage.open_stream(storage_key)
+
+    inline_allowed = inline and mime_type in {
         "application/pdf",
         "image/png",
         "image/jpeg",
@@ -160,7 +174,7 @@ async def download_document(
         "text/plain",
     }
     disp = "inline" if inline_allowed else "attachment"
-    encoded_name = quote(doc.original_filename)
+    encoded_name = quote(original_filename)
     headers = {
         "Content-Disposition": f"{disp}; filename*=UTF-8''{encoded_name}",
         "Content-Security-Policy": (
@@ -169,7 +183,7 @@ async def download_document(
         "X-Content-Type-Options": "nosniff",
         "X-Frame-Options": "SAMEORIGIN" if inline_allowed else "DENY",
     }
-    return StreamingResponse(stream, media_type=ver.mime_type, headers=headers)
+    return StreamingResponse(stream, media_type=mime_type, headers=headers)
 
 
 @router.post("/{document_id}/reprocess", response_model=JobResponse | None, status_code=202)

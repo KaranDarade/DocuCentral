@@ -32,6 +32,8 @@ class AIGenerationResult:
 class AIProvider(Protocol):
     provider_name: str
     model_name: str
+    embed_provider_name: str
+    embed_model_name: str
 
     async def generate_json(
         self,
@@ -92,11 +94,17 @@ class DeterministicAIProvider:
     """Zero-network deterministic provider used by default in tests and offline dev."""
 
     provider_name = "deterministic"
+    embed_provider_name = "deterministic"
 
     def __init__(
-        self, *, model_name: str = "docucentral-deterministic-v1", embed_dim: int = 768
+        self,
+        *,
+        model_name: str = "docucentral-deterministic-v1",
+        embed_model: str = "deterministic-trigram-768",
+        embed_dim: int = 768,
     ) -> None:
         self.model_name = model_name
+        self.embed_model_name = embed_model
         self.embed_dim = embed_dim
 
     @staticmethod
@@ -266,6 +274,7 @@ class OllamaAIProvider:
     """Local Ollama REST client using qwen3 / nomic-embed-text."""
 
     provider_name = "ollama"
+    embed_provider_name = "ollama"
 
     def __init__(
         self, *, base_url: str, chat_model: str, embed_model: str, embed_dim: int = 768
@@ -273,6 +282,7 @@ class OllamaAIProvider:
         self.base_url = base_url.rstrip("/")
         self.model_name = chat_model
         self.embed_model = embed_model
+        self.embed_model_name = embed_model
         self.embed_dim = embed_dim
 
     async def generate_json(
@@ -377,10 +387,20 @@ class GeminiAIProvider:
     """Google Gemini API REST adapter."""
 
     provider_name = "gemini"
+    embed_provider_name = "gemini"
 
-    def __init__(self, *, api_key: str, chat_model: str, embed_dim: int = 768) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        chat_model: str,
+        embed_model: str = "gemini-embedding-001",
+        embed_dim: int = 768,
+    ) -> None:
         self.api_key = api_key
         self.model_name = chat_model
+        self.embed_model = embed_model
+        self.embed_model_name = embed_model
         self.embed_dim = embed_dim
 
     async def generate_json(
@@ -405,7 +425,11 @@ class GeminiAIProvider:
             },
         }
         async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, params={"key": self.api_key}, json=payload)
+            resp = await client.post(
+                url,
+                headers={"x-goog-api-key": self.api_key},
+                json=payload,
+            )
             if resp.status_code >= 400:
                 raise AIProviderError(f"Gemini error {resp.status_code}: {resp.text[:300]}")
             body = resp.json()
@@ -458,7 +482,8 @@ class GeminiAIProvider:
             async with http.stream(
                 "POST",
                 url,
-                params={"key": self.api_key, "alt": "sse"},
+                params={"alt": "sse"},
+                headers={"x-goog-api-key": self.api_key},
                 json=payload,
             ) as resp:
                 if resp.status_code >= 400:
@@ -497,36 +522,65 @@ class GeminiAIProvider:
                 async for delta in _consume(owned_client):
                     yield delta
 
-    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+    async def embed_texts(
+        self,
+        texts: list[str],
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> list[list[float]]:
         if not texts:
             return []
-        url = "https://generativelanguage.googleapis.com/v1beta/models/text-embedding-004:embedContent"
-        out: list[list[float]] = []
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.embed_model}:embedContent"
+        )
+
+        async def _run(http: httpx.AsyncClient) -> list[list[float]]:
+            out: list[list[float]] = []
             for t in texts:
-                resp = await client.post(
+                resp = await http.post(
                     url,
-                    params={"key": self.api_key},
+                    headers={"x-goog-api-key": self.api_key},
                     json={
+                        "model": f"models/{self.embed_model}",
                         "content": {"parts": [{"text": t}]},
                         "outputDimensionality": self.embed_dim,
                     },
                 )
                 if resp.status_code >= 400:
-                    raise AIProviderError(f"Gemini embed error {resp.status_code}")
+                    raise AIProviderError(
+                        f"Gemini embed error {resp.status_code}: {resp.text[:200]}"
+                    )
                 out.append([float(v) for v in resp.json()["embedding"]["values"]])
-        _validate_embed_dims(out, self.embed_dim, self.provider_name)
-        return out
+            return out
+
+        if client is not None:
+            vectors = await _run(client)
+        else:
+            async with httpx.AsyncClient(timeout=60.0) as owned_client:
+                vectors = await _run(owned_client)
+        _validate_embed_dims(vectors, self.embed_dim, self.provider_name)
+        return vectors
 
 
 class OpenAIProvider:
     """OpenAI REST adapter."""
 
     provider_name = "openai"
+    embed_provider_name = "openai"
 
-    def __init__(self, *, api_key: str, chat_model: str, embed_dim: int = 768) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        chat_model: str,
+        embed_model: str = "text-embedding-3-small",
+        embed_dim: int = 768,
+    ) -> None:
         self.api_key = api_key
         self.model_name = chat_model
+        self.embed_model = embed_model
+        self.embed_model_name = embed_model
         self.embed_dim = embed_dim
 
     async def generate_json(
@@ -647,7 +701,7 @@ class OpenAIProvider:
                 "https://api.openai.com/v1/embeddings",
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 json={
-                    "model": "text-embedding-3-small",
+                    "model": self.embed_model,
                     "input": texts,
                     "dimensions": self.embed_dim,
                 },
@@ -660,9 +714,67 @@ class OpenAIProvider:
         return vectors
 
 
-def get_ai_provider(settings: Settings) -> AIProvider:
-    """Return configured AIProvider from Settings (defaulting to deterministic fallback)."""
-    kind = settings.ai_provider.lower()
+class CompositeAIProvider:
+    """Routes chat/extraction and vector embeddings to independent configured providers."""
+
+    def __init__(self, *, chat_provider: AIProvider, embed_provider: AIProvider) -> None:
+        self._chat = chat_provider
+        self._embed = embed_provider
+        self.provider_name = chat_provider.provider_name
+        self.model_name = chat_provider.model_name
+        self.embed_provider_name = getattr(
+            embed_provider, "embed_provider_name", embed_provider.provider_name
+        )
+        self.embed_model_name = getattr(
+            embed_provider, "embed_model_name", embed_provider.model_name
+        )
+
+    async def generate_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+    ) -> AIGenerationResult:
+        return await self._chat.generate_json(
+            system_prompt=system_prompt, user_prompt=user_prompt, json_schema=json_schema
+        )
+
+    async def generate_stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> AsyncIterator[str]:
+        async for delta in self._chat.generate_stream(
+            system_prompt=system_prompt, user_prompt=user_prompt
+        ):
+            yield delta
+
+    async def stream_with_usage(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        usage_out: dict[str, int] | None = None,
+    ) -> AsyncIterator[str]:
+        stream_fn = getattr(self._chat, "stream_with_usage", None)
+        if callable(stream_fn):
+            iterator: Any = stream_fn(
+                system_prompt=system_prompt, user_prompt=user_prompt, usage_out=usage_out
+            )
+        else:
+            iterator = self._chat.generate_stream(
+                system_prompt=system_prompt, user_prompt=user_prompt
+            )
+        async for delta in iterator:
+            yield str(delta)
+
+    async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        return await self._embed.embed_texts(texts)
+
+
+def _build_single_provider(kind: str, settings: Settings) -> AIProvider:
     if kind == "ollama":
         return OllamaAIProvider(
             base_url=settings.ollama_base_url,
@@ -674,12 +786,25 @@ def get_ai_provider(settings: Settings) -> AIProvider:
         return GeminiAIProvider(
             api_key=settings.gemini_api_key,
             chat_model=settings.gemini_chat_model,
+            embed_model=settings.gemini_embed_model,
             embed_dim=settings.rag_embedding_dim,
         )
     if kind == "openai" and settings.openai_api_key:
         return OpenAIProvider(
             api_key=settings.openai_api_key,
             chat_model=settings.openai_chat_model,
+            embed_model=settings.openai_embed_model,
             embed_dim=settings.rag_embedding_dim,
         )
     return DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
+
+
+def get_ai_provider(settings: Settings) -> AIProvider:
+    """Return configured AIProvider, optionally separating chat and embedding providers."""
+    chat_kind = settings.ai_provider.lower().strip()
+    embed_kind = settings.effective_embedding_provider()
+    chat_provider = _build_single_provider(chat_kind, settings)
+    if embed_kind == chat_kind:
+        return chat_provider
+    embed_provider = _build_single_provider(embed_kind, settings)
+    return CompositeAIProvider(chat_provider=chat_provider, embed_provider=embed_provider)

@@ -1,5 +1,6 @@
 """Worker handler executing index_document jobs to populate chunk embeddings."""
 
+import json
 import uuid
 
 import structlog
@@ -76,6 +77,16 @@ async def handle_index_document(
                 f"Embedding dimension mismatch: expected {expected_dim}, got {len(vec)}."
             )
 
+    embed_provider = getattr(ai_provider, "embed_provider_name", ai_provider.provider_name)
+    embed_model = getattr(ai_provider, "embed_model_name", ai_provider.model_name)
+    chunk_meta_json = json.dumps(
+        {
+            "embedding_provider": embed_provider,
+            "embedding_model": embed_model,
+            "embedding_dim": expected_dim,
+        }
+    )
+
     async with session_factory() as db:
         await set_tenant_context(db, job.organization_id)
         await db.execute(
@@ -97,7 +108,7 @@ async def handle_index_document(
                         (id, organization_id, document_id, version_number, page_number,
                          chunk_index, content, token_count, embedding, metadata_json)
                         VALUES (:id, :org_id, :doc_id, :ver, :pg, :idx, :content, :tok,
-                                CAST(:vec AS vector), '{}'::jsonb)
+                                CAST(:vec AS vector), CAST(:meta AS jsonb))
                         """
                     ),
                     {
@@ -110,6 +121,7 @@ async def handle_index_document(
                         "content": chunk.content,
                         "tok": chunk.token_count,
                         "vec": _vector_literal(vec),
+                        "meta": chunk_meta_json,
                     },
                 )
             else:
@@ -120,7 +132,7 @@ async def handle_index_document(
                         (id, organization_id, document_id, version_number, page_number,
                          chunk_index, content, token_count, embedding_arr, metadata_json)
                         VALUES (:id, :org_id, :doc_id, :ver, :pg, :idx, :content, :tok,
-                                :vec, '{}'::jsonb)
+                                :vec, CAST(:meta AS jsonb))
                         """
                     ),
                     {
@@ -133,6 +145,7 @@ async def handle_index_document(
                         "content": chunk.content,
                         "tok": chunk.token_count,
                         "vec": vec,
+                        "meta": chunk_meta_json,
                     },
                 )
         await db.commit()
@@ -142,4 +155,6 @@ async def handle_index_document(
         document_id=str(job.document_id),
         chunk_count=len(chunks),
         pgvector=pgvec,
+        embedding_provider=embed_provider,
+        embedding_model=embed_model,
     )

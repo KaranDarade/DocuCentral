@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.exceptions import BadRequestError, UnsupportedMediaTypeError
 from app.documents.mime import sanitize_filename, verify_uploaded_mime
 from app.storage.backend import LocalStorageBackend, S3StorageBackend
+from tests.conftest import get_test_settings
 
 
 async def test_local_storage_traversal_protection_and_roundtrip(tmp_path: Path) -> None:
@@ -81,6 +82,164 @@ async def test_s3_storage_adapter_roundtrip() -> None:
     assert await s3.get_bytes("orgs/o1/test.pdf") == b"%PDF-1.7\n..."
     await s3.delete("orgs/o1/test.pdf")
     assert not await s3.exists("orgs/o1/test.pdf")
+
+
+async def test_s3_open_stream_large_interrupted_error_and_concurrent() -> None:
+    import asyncio
+    from collections.abc import Iterator
+
+    objects: dict[str, bytes] = {}
+    closed_bodies: list[str] = []
+
+    class _StreamingFakeBody:
+        def __init__(self, key: str, data: bytes, *, fail_after_chunks: int | None = None) -> None:
+            self.key = key
+            self._data = data
+            self.fail_after_chunks = fail_after_chunks
+            self.read_called = False
+
+        def iter_chunks(self, chunk_size: int = 65536) -> Iterator[bytes]:
+            for yielded, idx in enumerate(range(0, len(self._data), chunk_size)):
+                if self.fail_after_chunks is not None and yielded >= self.fail_after_chunks:
+                    raise RuntimeError("S3 socket reset")
+                yield self._data[idx : idx + chunk_size]
+
+        def read(self) -> bytes:
+            self.read_called = True
+            return self._data
+
+        def close(self) -> None:
+            closed_bodies.append(self.key)
+
+    class _StreamingS3Client:
+        def __init__(self) -> None:
+            self.fail_key: str | None = None
+            self.bodies: list[_StreamingFakeBody] = []
+
+        def put_object(self, **kwargs: Any) -> None:
+            objects[str(kwargs["Key"])] = bytes(kwargs["Body"])
+
+        def get_object(self, **kwargs: Any) -> dict[str, Any]:
+            k = str(kwargs["Key"])
+            if k not in objects:
+                raise KeyError(k)
+            body = _StreamingFakeBody(
+                k, objects[k], fail_after_chunks=2 if k == self.fail_key else None
+            )
+            self.bodies.append(body)
+            return {"Body": body}
+
+        def head_object(self, **kwargs: Any) -> dict[str, Any]:
+            return {} if str(kwargs["Key"]) in objects else (_ for _ in ()).throw(KeyError())
+
+        def delete_object(self, **kwargs: Any) -> None:
+            objects.pop(str(kwargs["Key"]), None)
+
+    client = _StreamingS3Client()
+    s3 = S3StorageBackend(bucket="docucentral-stream-test", client=client)
+
+    # 1. Large object (300 KB) streams lazily in chunks without calling full read()
+    large_payload = b"ABCD" * (75 * 1024)
+    await s3.put_bytes("orgs/o1/large.bin", large_payload, content_type="application/octet-stream")
+    chunks: list[bytes] = [c async for c in s3.open_stream("orgs/o1/large.bin", chunk_size=32768)]
+    assert len(chunks) > 4
+    assert b"".join(chunks) == large_payload
+    assert client.bodies[-1].read_called is False
+    assert "orgs/o1/large.bin" in closed_bodies
+
+    # 2. Interrupted client disconnect closes underlying S3 body deterministically
+    closed_bodies.clear()
+    gen = s3.open_stream("orgs/o1/large.bin", chunk_size=32768)
+    first = await anext(gen)
+    assert len(first) == 32768
+    await gen.aclose()
+    assert "orgs/o1/large.bin" in closed_bodies
+
+    # 3. Upstream stream error propagates and closes body
+    closed_bodies.clear()
+    client.fail_key = "orgs/o1/large.bin"
+    with pytest.raises(RuntimeError, match="S3 socket reset"):
+        _ = [c async for c in s3.open_stream("orgs/o1/large.bin", chunk_size=32768)]
+    assert "orgs/o1/large.bin" in closed_bodies
+
+    # 4. Concurrent downloads isolate streams and close every handle cleanly
+    client.fail_key = None
+    closed_bodies.clear()
+    await s3.put_bytes("orgs/o1/b.bin", b"XYZ" * 40000)
+
+    async def _collect(key: str) -> bytes:
+        return b"".join([c async for c in s3.open_stream(key, chunk_size=16384)])
+
+    res_a, res_b = await asyncio.gather(_collect("orgs/o1/large.bin"), _collect("orgs/o1/b.bin"))
+    assert res_a == large_payload
+    assert res_b == b"XYZ" * 40000
+    assert closed_bodies.count("orgs/o1/large.bin") == 1
+    assert closed_bodies.count("orgs/o1/b.bin") == 1
+
+
+async def test_storage_recovery_reconciles_checksums_missing_and_orphans(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import uuid
+
+    from app.storage.recovery import verify_storage_and_db_consistency
+
+    await client.post(
+        "/api/v1/auth/register",
+        json={"email": "rec@example.com", "full_name": "Recovery User", "password": "Password123!"},
+    )
+    org_id = uuid.UUID(
+        (await client.post("/api/v1/organizations", json={"name": "Recovery Org"})).json()["id"]
+    )
+    pdf_bytes = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF"
+    up = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": str(org_id)},
+        files={"file": ("contract_v1.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert up.status_code == 201
+
+    storage = LocalStorageBackend(get_test_settings().local_storage_dir)
+
+    # 1. Clean state passes full SHA-256 checksum & size verification
+    async with admin_session_factory() as db:
+        clean = await verify_storage_and_db_consistency(
+            db, storage, organization_id=org_id, verify_checksums=True
+        )
+    assert clean.healthy is True
+    assert clean.checked_versions == 1
+    assert clean.checksum_verified_count == 1
+
+    # 2. Orphaned object + corrupted bytes are caught cleanly
+    orphan_key = f"orgs/{org_id}/orphan_leftover.bin"
+    await storage.put_bytes(orphan_key, b"orphan data")
+    async with admin_session_factory() as db:
+        version_key = (
+            await db.execute(
+                text("SELECT storage_key FROM public.document_versions WHERE organization_id = :o"),
+                {"o": org_id},
+            )
+        ).scalar_one()
+    # Flip 1 byte keeping same length -> SHA-256 mismatch
+    await storage.put_bytes(version_key, b"%PDF-1.5" + pdf_bytes[8:])
+    async with admin_session_factory() as db:
+        corrupted = await verify_storage_and_db_consistency(
+            db, storage, organization_id=org_id, verify_checksums=True
+        )
+    assert corrupted.healthy is False
+    assert orphan_key in corrupted.orphaned_in_storage
+    assert len(corrupted.checksum_mismatches) == 1
+    assert corrupted.checksum_mismatches[0]["storage_key"] == version_key
+
+    # 3. Missing object is detected cleanly
+    await storage.delete(version_key)
+    async with admin_session_factory() as db:
+        missing = await verify_storage_and_db_consistency(
+            db, storage, organization_id=org_id, verify_checksums=True
+        )
+    assert missing.healthy is False
+    assert version_key in missing.missing_in_storage
 
 
 def test_mime_sniffing_and_sanitization() -> None:

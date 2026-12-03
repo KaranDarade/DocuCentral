@@ -78,16 +78,33 @@ class Settings(BaseSettings):
 
     # AI Providers, Extraction, RAG & Webhooks
     ai_provider: str = "deterministic"  # "deterministic" | "ollama" | "gemini" | "openai"
+    embedding_provider: str | None = None  # Defaults to ai_provider when None
     ollama_base_url: str = "http://localhost:11434"
     ollama_chat_model: str = "qwen3:4b"
     ollama_embed_model: str = "nomic-embed-text:latest"
     gemini_api_key: str | None = None
     gemini_chat_model: str = "gemini-2.5-flash"
+    gemini_embed_model: str = "gemini-embedding-001"
     openai_api_key: str | None = None
     openai_chat_model: str = "gpt-4o-mini"
+    openai_embed_model: str = "text-embedding-3-small"
     extraction_review_confidence_threshold: float = 0.80
     rag_embedding_dim: int = 768
     webhook_allow_private_ips: bool = False
+
+    def effective_embedding_provider(self) -> str:
+        raw = self.embedding_provider or self.ai_provider
+        return raw.lower().strip()
+
+    def _require_ai_provider_config(self, provider: str, *, env_var: str) -> None:
+        if provider not in {"deterministic", "ollama", "gemini", "openai"}:
+            raise ValueError(f"Unsupported {env_var}: {provider!r}.")
+        if provider == "gemini" and not (self.gemini_api_key and self.gemini_api_key.strip()):
+            raise ValueError(f"GEMINI_API_KEY is required when {env_var}=gemini.")
+        if provider == "openai" and not (self.openai_api_key and self.openai_api_key.strip()):
+            raise ValueError(f"OPENAI_API_KEY is required when {env_var}=openai.")
+        if provider == "ollama" and not self.ollama_base_url.strip():
+            raise ValueError(f"OLLAMA_BASE_URL is required when {env_var}=ollama.")
 
     @model_validator(mode="after")
     def _validate_provider_requirements(self) -> "Settings":
@@ -108,15 +125,11 @@ class Settings(BaseSettings):
         if email == "smtp" and not (self.smtp_host and self.smtp_host.strip()):
             raise ValueError("SMTP_HOST is required when EMAIL_PROVIDER=smtp.")
 
-        ai = self.ai_provider.lower().strip()
-        if ai not in {"deterministic", "ollama", "gemini", "openai"}:
-            raise ValueError(f"Unsupported AI_PROVIDER: {self.ai_provider!r}.")
-        if ai == "gemini" and not (self.gemini_api_key and self.gemini_api_key.strip()):
-            raise ValueError("GEMINI_API_KEY is required when AI_PROVIDER=gemini.")
-        if ai == "openai" and not (self.openai_api_key and self.openai_api_key.strip()):
-            raise ValueError("OPENAI_API_KEY is required when AI_PROVIDER=openai.")
-        if ai == "ollama" and not self.ollama_base_url.strip():
-            raise ValueError("OLLAMA_BASE_URL is required when AI_PROVIDER=ollama.")
+        self._require_ai_provider_config(self.ai_provider.lower().strip(), env_var="AI_PROVIDER")
+        if self.embedding_provider is not None and self.embedding_provider.strip():
+            self._require_ai_provider_config(
+                self.effective_embedding_provider(), env_var="EMBEDDING_PROVIDER"
+            )
 
         return self
 

@@ -114,6 +114,8 @@ async def test_cloud_sse_streaming_gemini_and_openai_mocks() -> None:
 
     async def _gemini_handler(request: httpx.Request) -> httpx.Response:
         assert request.url.params.get("alt") == "sse"
+        assert "key" not in request.url.params
+        assert request.headers.get("x-goog-api-key") == "dummy-gem-key"
         return httpx.Response(
             200, content=gemini_sse, headers={"Content-Type": "text/event-stream"}
         )
@@ -887,3 +889,266 @@ def test_parse_confidence_coerces_qualitative_and_percentage_labels() -> None:
     assert _parse_confidence(1.5) == pytest.approx(0.015)
     assert _parse_confidence("unparseable", default=0.55) == pytest.approx(0.55)
     assert _parse_confidence(True, default=0.5) == pytest.approx(0.5)
+
+
+async def test_embedding_provider_separation_and_space_isolation(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+    worker_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from app.ai.providers import CompositeAIProvider, get_ai_provider
+
+    # 1. Settings decouples chat AI_PROVIDER from EMBEDDING_PROVIDER cleanly
+    sep_settings = Settings(
+        secret_key="test-secret-key-at-least-thirty-two-chars-long",
+        database_url=DEFAULT_APP_URL,
+        ai_provider="gemini",
+        gemini_api_key="dummy-gem",
+        embedding_provider="ollama",
+        ollama_base_url="http://localhost:11434",
+        ollama_embed_model="nomic-embed-text:latest",
+    )
+    composite = get_ai_provider(sep_settings)
+    assert isinstance(composite, CompositeAIProvider)
+    assert composite.provider_name == "gemini"
+    assert composite.embed_provider_name == "ollama"
+    assert composite.embed_model_name == "nomic-embed-text:latest"
+
+    with pytest.raises(ValidationError, match="EMBEDDING_PROVIDER=openai"):
+        Settings(
+            secret_key="test-secret-key-at-least-thirty-two-chars-long",
+            database_url=DEFAULT_APP_URL,
+            ai_provider="deterministic",
+            embedding_provider="openai",
+            openai_api_key="",
+        )
+
+    # 2. GeminiAIProvider.embed_texts targets configurable model & x-goog-api-key header
+    async def _gem_embed_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/models/gemini-embedding-001:embedContent")
+        assert "key" not in request.url.params
+        assert request.headers.get("x-goog-api-key") == "dummy-gem"
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["outputDimensionality"] == 768
+        return httpx.Response(200, json={"embedding": {"values": [0.1] * 768}})
+
+    gem = GeminiAIProvider(
+        api_key="dummy-gem", chat_model="gemini-2.5-flash", embed_model="gemini-embedding-001"
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_gem_embed_handler)) as mock_http:
+        vecs = await gem.embed_texts(["sample chunk"], client=mock_http)
+    assert len(vecs) == 1 and len(vecs[0]) == 768
+
+    # 3. Chunks indexed under Nomic are never dense-scored by Gemini query vectors
+    await client.post(
+        "/api/v1/auth/register",
+        json={"email": "embsep@example.com", "full_name": "Emb Sep", "password": "Password123!"},
+    )
+    org_id = (await client.post("/api/v1/organizations", json={"name": "Emb Org"})).json()["id"]
+    up = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={"file": ("nomic.txt", b"UniqueTermAlpha net thirty payment.", "text/plain")},
+    )
+    doc_id = uuid.UUID(up.json()["id"])
+
+    async with admin_session_factory() as db:
+        await db.execute(
+            text(
+                "INSERT INTO public.document_pages (id, organization_id, document_id, "
+                "version_number, page_number, extracted_text, char_count) "
+                "VALUES (:pid, :o, :d, 1, 1, 'UniqueTermAlpha net thirty payment.', 35)"
+            ),
+            {"pid": str(uuid.uuid4()), "o": org_id, "d": str(doc_id)},
+        )
+        await db.commit()
+
+    fixed_vec = [0.0] * 768
+    fixed_vec[0] = 1.0
+
+    class _NomicIndexedStub(DeterministicAIProvider):
+        embed_provider_name = "ollama"
+
+        def __init__(self) -> None:
+            super().__init__(embed_model="nomic-embed-text:latest")
+
+        async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            return [fixed_vec for _ in texts]
+
+    job = ClaimedJob(
+        id=9992,
+        organization_id=uuid.UUID(org_id),
+        document_id=doc_id,
+        document_ver=1,
+        job_type="index_document",
+        idempotency_key="emb-sep-key",
+        payload={},
+        attempts=1,
+        max_attempts=3,
+        fencing_token=1,
+    )
+    await handle_index_document(
+        job, session_factory=worker_session_factory, ai_provider=_NomicIndexedStub()
+    )
+
+    class _GeminiQueryStub(DeterministicAIProvider):
+        embed_provider_name = "gemini"
+
+        def __init__(self) -> None:
+            super().__init__(embed_model="gemini-embedding-001")
+
+        async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            return [fixed_vec for _ in texts]
+
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, uuid.UUID(org_id))
+        inv = await RAGService.inspect_embedding_inventory(db, organization_id=uuid.UUID(org_id))
+        assert inv == [
+            {
+                "embedding_provider": "ollama",
+                "embedding_model": "nomic-embed-text:latest",
+                "chunk_count": 1,
+            }
+        ]
+        # Query without matching FTS keywords + mismatched dense embedding space -> 0 hits!
+        mismatched_hits = await RAGService.hybrid_search(
+            db,
+            organization_id=uuid.UUID(org_id),
+            query="totally unrelated lexical phrase",
+            ai_provider=_GeminiQueryStub(),
+            top_k=5,
+        )
+        assert mismatched_hits == []
+
+        # Query under matching ollama/nomic-embed-text:latest space retrieves the dense chunk
+        matched_hits = await RAGService.hybrid_search(
+            db,
+            organization_id=uuid.UUID(org_id),
+            query="totally unrelated lexical phrase",
+            ai_provider=_NomicIndexedStub(),
+            top_k=5,
+        )
+        assert len(matched_hits) == 1
+        assert matched_hits[0].document_id == doc_id
+
+
+async def test_messy_llm_extraction_glitches_route_to_review_without_mutation(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+    worker_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    await client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "glitch@example.com",
+            "full_name": "Glitch User",
+            "password": "Password123!",
+        },
+    )
+    org_id = (await client.post("/api/v1/organizations", json={"name": "Glitch Org"})).json()["id"]
+    up = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={"file": ("messy_inv.txt", b"Vendor: Ambiguous Co\nTotal: $250.00", "text/plain")},
+    )
+    doc_id = uuid.UUID(up.json()["id"])
+
+    async with admin_session_factory() as db:
+        await db.execute(
+            text(
+                "INSERT INTO public.document_pages (id, organization_id, document_id, "
+                "version_number, page_number, extracted_text, char_count) "
+                "VALUES (:pid, :o, :d, 1, 1, "
+                "'Vendor: Ambiguous Co\nSubtotal: 200\nTotal: $250.00', 48)"
+            ),
+            {"pid": str(uuid.uuid4()), "o": org_id, "d": str(doc_id)},
+        )
+        await db.commit()
+
+    class _MessyQwenLikeProvider(DeterministicAIProvider):
+        async def generate_json(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            json_schema: dict[str, Any] | None = None,
+        ) -> AIGenerationResult:
+            _ = (user_prompt, json_schema)
+            if "Classify" in system_prompt:
+                data: dict[str, Any] = {"document_type_slug": "invoice", "confidence": "high"}
+            else:
+                data = {
+                    "fields": [
+                        {
+                            "field_key": "vendor_name",
+                            "value": "Ambiguous Co",
+                            "confidence": "high",
+                            "source_quote": "Vendor: Ambiguous Co",
+                        },
+                        {
+                            "field_key": "invoice_number",
+                            "value": "INV-2:2026-8841",
+                            "confidence": "92%",
+                            "source_quote": "INV-2:2026-8841",
+                        },
+                        {
+                            "field_key": "invoice_date",
+                            "value": "2026-1:18",
+                            "confidence": "low",
+                            "source_quote": "2026-1:18",
+                        },
+                        {"field_key": "subtotal", "value": "200.00", "confidence": 0.9},
+                        {"field_key": "tax_amount", "value": "20.00", "confidence": 0.9},
+                        {"field_key": "total_amount", "value": "250.00", "confidence": "high"},
+                    ]
+                }
+            return AIGenerationResult(
+                data=data,
+                raw_text=json.dumps(data),
+                provider="ollama",
+                model="qwen3:4b",
+                prompt_tokens=20,
+                completion_tokens=20,
+                latency_ms=10,
+            )
+
+    job = ClaimedJob(
+        id=9996,
+        organization_id=uuid.UUID(org_id),
+        document_id=doc_id,
+        document_ver=1,
+        job_type="classify_extract",
+        idempotency_key="glitch-test-1",
+        payload={},
+        attempts=1,
+        max_attempts=3,
+        fencing_token=1,
+    )
+    await handle_classify_extract(
+        job,
+        session_factory=worker_session_factory,
+        ai_provider=_MessyQwenLikeProvider(),
+        settings=get_test_settings(),
+    )
+
+    ext = (
+        await client.get(
+            f"/api/v1/documents/{doc_id}/extraction", headers={"X-Organization-Id": org_id}
+        )
+    ).json()
+    assert ext["status"] == "needs_review"
+    by_key = {f["field_key"]: f for f in ext["fields"]}
+    # Raw uncertain formatting is preserved untouched rather than silently rewritten
+    assert by_key["invoice_date"]["raw_value"] == "2026-1:18"
+    assert by_key["invoice_date"]["raw_confidence"] == pytest.approx(0.35)
+    assert by_key["invoice_number"]["raw_value"] == "INV-2:2026-8841"
+    assert by_key["invoice_number"]["raw_confidence"] == pytest.approx(0.92)
+    assert by_key["vendor_name"]["raw_confidence"] == pytest.approx(0.9)
+
+    val_by_key = {v["rule_key"]: v for v in ext["validations"]}
+    assert val_by_key["iso_invoice_date"]["passed"] is False
+    assert val_by_key["invoice_math_balance"]["passed"] is False
+
+    reviews = (await client.get("/api/v1/reviews", headers={"X-Organization-Id": org_id})).json()
+    assert len(reviews) == 1
+    assert "Arithmetic mismatch" in reviews[0]["reason"]

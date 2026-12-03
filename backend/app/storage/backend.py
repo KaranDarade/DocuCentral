@@ -1,11 +1,12 @@
 """Pluggable StorageBackend protocol with LocalStorageBackend and S3StorageBackend."""
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -38,6 +39,13 @@ class StoredObjectInfo:
     header_bytes: bytes
 
 
+@dataclass(frozen=True)
+class StoredObjectInventoryEntry:
+    storage_key: str
+    size_bytes: int
+    etag: str | None = None
+
+
 class StorageBackend(Protocol):
     """Protocol implemented by local filesystem and S3-compatible object backends."""
 
@@ -61,6 +69,10 @@ class StorageBackend(Protocol):
     async def delete(self, storage_key: str) -> None: ...
 
     async def exists(self, storage_key: str) -> bool: ...
+
+    def iter_objects(
+        self, *, prefix: str = "orgs/"
+    ) -> AsyncIterator[StoredObjectInventoryEntry]: ...
 
 
 def _win_long_path(path: Path) -> Path:
@@ -173,6 +185,32 @@ class LocalStorageBackend:
         path = self._resolve_path(storage_key)
         return await asyncio.to_thread(path.is_file)
 
+    async def iter_objects(
+        self, *, prefix: str = "orgs/"
+    ) -> AsyncIterator[StoredObjectInventoryEntry]:
+        clean_prefix = prefix.strip("/")
+
+        def _collect() -> list[StoredObjectInventoryEntry]:
+            base = (
+                _win_long_path(self.root / clean_prefix)
+                if clean_prefix
+                else _win_long_path(self.root)
+            )
+            if not base.exists():
+                return []
+            entries: list[StoredObjectInventoryEntry] = []
+            for p in base.rglob("*"):
+                if not p.is_file() or p.name.startswith("."):
+                    continue
+                rel = p.relative_to(_win_long_path(self.root)).as_posix()
+                entries.append(
+                    StoredObjectInventoryEntry(storage_key=rel, size_bytes=p.stat().st_size)
+                )
+            return entries
+
+        for entry in await asyncio.to_thread(_collect):
+            yield entry
+
 
 class S3StorageBackend:
     """S3-compatible object storage backend (AWS S3, MinIO, Cloudflare R2)."""
@@ -248,9 +286,62 @@ class S3StorageBackend:
     async def open_stream(
         self, storage_key: str, *, chunk_size: int = 65536
     ) -> AsyncIterator[bytes]:
-        data = await self.get_bytes(storage_key)
-        for i in range(0, len(data), chunk_size):
-            yield data[i : i + chunk_size]
+        validate_storage_key(storage_key)
+        try:
+            obj = await asyncio.to_thread(
+                self._client.get_object, Bucket=self.bucket, Key=storage_key
+            )
+        except Exception as exc:
+            raise NotFoundError("Stored document content not found.") from exc
+
+        body = obj.get("Body")
+        if body is None:
+            raise NotFoundError("Stored document content not found.")
+
+        iter_chunks_fn = getattr(body, "iter_chunks", None)
+        read_fn = getattr(body, "read", None)
+        chunk_iter: Iterator[bytes] | None = (
+            iter_chunks_fn(chunk_size=chunk_size) if callable(iter_chunks_fn) else None
+        )
+        read_supports_size = True
+        full_buffer_emitted = False
+
+        try:
+            while True:
+                if chunk_iter is not None:
+                    chunk = await asyncio.to_thread(next, chunk_iter, b"")
+                    if not chunk:
+                        break
+                    yield bytes(chunk)
+                elif callable(read_fn):
+                    if read_supports_size:
+                        try:
+                            chunk = await asyncio.to_thread(read_fn, chunk_size)
+                        except TypeError:
+                            read_supports_size = False
+                            continue
+                        if not chunk:
+                            break
+                        yield bytes(chunk)
+                    else:
+                        if full_buffer_emitted:
+                            break
+                        full_bytes = bytes(await asyncio.to_thread(read_fn))
+                        full_buffer_emitted = True
+                        for idx in range(0, len(full_bytes), chunk_size):
+                            yield full_bytes[idx : idx + chunk_size]
+                else:
+                    raise NotFoundError("Stored document stream body is unreadable.")
+        finally:
+            if chunk_iter is not None:
+                iter_close = getattr(chunk_iter, "close", None)
+                if callable(iter_close):
+                    with contextlib.suppress(Exception):
+                        iter_close()
+            close_fn = getattr(body, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
 
     async def delete(self, storage_key: str) -> None:
         validate_storage_key(storage_key)
@@ -263,6 +354,27 @@ class S3StorageBackend:
             return True
         except Exception:
             return False
+
+    async def iter_objects(
+        self, *, prefix: str = "orgs/"
+    ) -> AsyncIterator[StoredObjectInventoryEntry]:
+        token: str | None = None
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": self.bucket, "Prefix": prefix}
+            if token is not None:
+                kwargs["ContinuationToken"] = token
+            page = await asyncio.to_thread(self._client.list_objects_v2, **kwargs)
+            for item in page.get("Contents") or []:
+                yield StoredObjectInventoryEntry(
+                    storage_key=str(item["Key"]),
+                    size_bytes=int(item.get("Size", 0)),
+                    etag=str(item["ETag"]).strip('"') if item.get("ETag") else None,
+                )
+            if not page.get("IsTruncated"):
+                break
+            token = page.get("NextContinuationToken")
+            if not token:
+                break
 
 
 def get_storage_backend(settings: Settings) -> StorageBackend:
