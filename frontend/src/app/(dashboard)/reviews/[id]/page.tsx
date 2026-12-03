@@ -180,7 +180,9 @@ export default function ReviewWorkspacePage() {
                         {f.field_label}
                       </Label>
                       <span className="text-xs text-slate-500">
-                        {Math.round(f.raw_confidence * 100)}% conf
+                        {f.calibrated_confidence !== null
+                          ? `${Math.round(f.calibrated_confidence * 100)}% cal (${Math.round(f.raw_confidence * 100)}% raw)`
+                          : `${Math.round(f.raw_confidence * 100)}% raw (uncalibrated)`}
                       </span>
                     </div>
                     <Input

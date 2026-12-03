@@ -52,6 +52,42 @@ function extractFetchInit(options: ApiFetchOptions): RequestInit {
   return rest;
 }
 
+export interface BlobResponse {
+  blob: Blob;
+  filename: string | null;
+  contentType: string | null;
+}
+
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null;
+  const starMatch = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+  if (starMatch?.[1]) {
+    try {
+      return decodeURIComponent(starMatch[1].trim());
+    } catch {
+      return starMatch[1].trim();
+    }
+  }
+  const plainMatch = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
+  return plainMatch?.[1]?.trim() ?? null;
+}
+
+async function throwIfErrorResponse(res: Response): Promise<void> {
+  if (res.ok) return;
+  let payload: ApiErrorPayload | null = null;
+  try {
+    payload = (await res.json()) as ApiErrorPayload;
+  } catch {
+    // ignore non-JSON error body
+  }
+  throw new ApiError(
+    res.status,
+    payload?.error?.code ?? "http_error",
+    payload?.error?.message ?? `Request failed with status ${res.status}`,
+    payload?.error?.request_id,
+  );
+}
+
 export async function apiFetch<T>(
   path: string,
   options: ApiFetchOptions = {},
@@ -65,26 +101,36 @@ export async function apiFetch<T>(
     credentials: "include",
   });
 
-  if (!res.ok) {
-    let payload: ApiErrorPayload | null = null;
-    try {
-      payload = (await res.json()) as ApiErrorPayload;
-    } catch {
-      // ignore non-JSON error body
-    }
-    throw new ApiError(
-      res.status,
-      payload?.error?.code ?? "http_error",
-      payload?.error?.message ?? `Request failed with status ${res.status}`,
-      payload?.error?.request_id,
-    );
-  }
+  await throwIfErrorResponse(res);
 
   if (res.status === 204) {
     return undefined as T;
   }
 
   return (await res.json()) as T;
+}
+
+export async function apiFetchBlob(
+  path: string,
+  options: ApiFetchOptions = {},
+): Promise<BlobResponse> {
+  const rest = extractFetchInit(options);
+  const headers = buildHeaders(options);
+
+  const res = await fetch(path, {
+    ...rest,
+    headers,
+    credentials: "include",
+  });
+
+  await throwIfErrorResponse(res);
+
+  const blob = await res.blob();
+  return {
+    blob,
+    filename: parseContentDispositionFilename(res.headers.get("Content-Disposition")),
+    contentType: res.headers.get("Content-Type"),
+  };
 }
 
 export async function apiStreamSSE(

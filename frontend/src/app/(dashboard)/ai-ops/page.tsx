@@ -27,6 +27,10 @@ export default function AIOpsPage() {
   const queryClient = useQueryClient();
 
   const [datasetName, setDatasetName] = useState("");
+  const [selectedDatasetId, setSelectedDatasetId] = useState<string>("");
+  const [exampleSlug, setExampleSlug] = useState("invoice");
+  const [exampleText, setExampleText] = useState("");
+  const [exampleFieldsJson, setExampleFieldsJson] = useState('{"total_amount": "150.00"}');
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
@@ -70,6 +74,43 @@ export default function AIOpsPage() {
     } catch (error) {
       setErr(
         error instanceof ApiError ? error.message : "Failed to create dataset.",
+      );
+    }
+  }
+
+  async function handleAddExample(e: React.FormEvent) {
+    e.preventDefault();
+    const targetDatasetId = selectedDatasetId || datasetsQuery.data?.[0]?.id;
+    if (!targetDatasetId || !exampleText.trim()) return;
+    setErr(null);
+    setMsg(null);
+    let parsedFields: Record<string, string | null>;
+    try {
+      const candidate = JSON.parse(exampleFieldsJson) as unknown;
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+        throw new Error("Expected fields must be a JSON object.");
+      }
+      parsedFields = candidate as Record<string, string | null>;
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : "Invalid JSON fields.");
+      return;
+    }
+
+    try {
+      await apiFetch(`/api/v1/eval/datasets/${targetDatasetId}/examples`, {
+        method: "POST",
+        body: JSON.stringify({
+          input_text: exampleText.trim(),
+          expected_type_slug: exampleSlug.trim() || "invoice",
+          expected_fields: parsedFields,
+        }),
+      });
+      setExampleText("");
+      setMsg("Evaluation example added to dataset (assigned deterministically to 70/30 split).");
+      await queryClient.invalidateQueries({ queryKey: ["org", "eval-datasets"] });
+    } catch (error) {
+      setErr(
+        error instanceof ApiError ? error.message : "Failed to add evaluation example.",
       );
     }
   }
@@ -208,16 +249,65 @@ export default function AIOpsPage() {
                       {new Date(ds.created_at).toLocaleDateString()}
                     </p>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => handleSyncAndRun(ds.id)}
-                  >
-                    Sync HITL &amp; Run Eval
-                  </Button>
+                  <div className="flex gap-2">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setSelectedDatasetId(ds.id)}
+                    >
+                      Select
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => handleSyncAndRun(ds.id)}
+                    >
+                      Sync HITL &amp; Run Eval
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>
+
+            {(datasetsQuery.data?.length ?? 0) > 0 && (
+              <form
+                onSubmit={handleAddExample}
+                className="space-y-2.5 border-t border-slate-200 pt-3"
+              >
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  Add Gold Example (
+                  {(datasetsQuery.data ?? []).find(
+                    (d) => d.id === (selectedDatasetId || datasetsQuery.data?.[0]?.id),
+                  )?.name ?? "Dataset"}
+                  )
+                </p>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Input
+                    placeholder="Expected type slug (e.g. invoice)"
+                    value={exampleSlug}
+                    onChange={(e) => setExampleSlug(e.target.value)}
+                    required
+                  />
+                  <Input
+                    placeholder='Expected fields JSON e.g. {"total_amount":"150.00"}'
+                    value={exampleFieldsJson}
+                    onChange={(e) => setExampleFieldsJson(e.target.value)}
+                    required
+                  />
+                </div>
+                <textarea
+                  rows={2}
+                  placeholder="Sample document text..."
+                  className="w-full rounded-md border border-slate-300 px-3 py-1.5 text-xs focus:border-[#004A7C] focus:outline-none"
+                  value={exampleText}
+                  onChange={(e) => setExampleText(e.target.value)}
+                  required
+                />
+                <Button type="submit" size="sm" variant="outline">
+                  Add Example
+                </Button>
+              </form>
+            )}
           </CardContent>
         </Card>
 

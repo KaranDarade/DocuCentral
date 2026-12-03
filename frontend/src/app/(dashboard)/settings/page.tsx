@@ -7,6 +7,7 @@ import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
 import type {
   AuthResponse,
+  DocumentTypeResponse,
   OrganizationResponse,
   SessionResponse,
 } from "@/types/api";
@@ -35,6 +36,13 @@ export default function SettingsPage() {
   const [err, setErr] = useState<string | null>(null);
   const [loggingOutAll, setLoggingOutAll] = useState(false);
   const [changingPassword, setChangingPassword] = useState(false);
+  const [docTypeSlug, setDocTypeSlug] = useState("");
+  const [docTypeName, setDocTypeName] = useState("");
+  const [docTypeDescription, setDocTypeDescription] = useState("");
+  const [docTypeFieldsJson, setDocTypeFieldsJson] = useState(
+    '[{"key":"reference_number","label":"Reference Number","type":"string"}]',
+  );
+  const [creatingDocType, setCreatingDocType] = useState(false);
 
   const authQuery = useQuery({
     queryKey: ["auth", "me"],
@@ -50,6 +58,12 @@ export default function SettingsPage() {
     queryKey: ["org", "current", activeOrgId],
     queryFn: () =>
       apiFetch<OrganizationResponse>("/api/v1/organizations/current"),
+    enabled: Boolean(activeOrgId),
+  });
+
+  const docTypesQuery = useQuery({
+    queryKey: ["org", "document-types", activeOrgId],
+    queryFn: () => apiFetch<DocumentTypeResponse[]>("/api/v1/document-types"),
     enabled: Boolean(activeOrgId),
   });
 
@@ -150,6 +164,56 @@ export default function SettingsPage() {
           ? error.message
           : "Unable to update organization.",
       );
+    }
+  }
+
+  async function handleCreateDocType(e: React.FormEvent) {
+    e.preventDefault();
+    setMsg(null);
+    setErr(null);
+    let parsedSchema: Record<string, unknown>[];
+    try {
+      const candidate = JSON.parse(docTypeFieldsJson) as unknown;
+      if (!Array.isArray(candidate)) {
+        throw new Error("Field schema must be a JSON array.");
+      }
+      parsedSchema = candidate as Record<string, unknown>[];
+    } catch (error) {
+      setErr(
+        error instanceof Error
+          ? error.message
+          : "Invalid JSON in field schema.",
+      );
+      return;
+    }
+
+    setCreatingDocType(true);
+    try {
+      await apiFetch<DocumentTypeResponse>("/api/v1/document-types", {
+        method: "POST",
+        body: JSON.stringify({
+          slug: docTypeSlug.trim().toLowerCase(),
+          name: docTypeName.trim(),
+          description: docTypeDescription.trim(),
+          field_schema: parsedSchema,
+          validation_rules: [],
+        }),
+      });
+      setDocTypeSlug("");
+      setDocTypeName("");
+      setDocTypeDescription("");
+      setMsg("Custom document type created.");
+      await queryClient.invalidateQueries({
+        queryKey: ["org", "document-types", activeOrgId],
+      });
+    } catch (error) {
+      setErr(
+        error instanceof ApiError
+          ? error.message
+          : "Unable to create document type.",
+      );
+    } finally {
+      setCreatingDocType(false);
     }
   }
 
@@ -284,6 +348,101 @@ export default function SettingsPage() {
               </div>
               {isAdmin && <Button type="submit">Save Changes</Button>}
             </form>
+          </CardContent>
+        </Card>
+      )}
+
+      {activeOrgId && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Document Types &amp; Extraction Schemas</CardTitle>
+            <CardDescription>
+              Configured document classes and structured field schemas for this
+              organization. Admins can add custom document types.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="divide-y divide-slate-100">
+              {(docTypesQuery.data ?? []).map((dt) => (
+                <div
+                  key={dt.id}
+                  className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm"
+                >
+                  <div>
+                    <p className="font-medium text-[#111827]">
+                      {dt.name}{" "}
+                      <span className="font-mono text-xs text-slate-500">
+                        ({dt.slug})
+                      </span>
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {dt.description || "Custom document schema"} ·{" "}
+                      {dt.field_schema.length} fields
+                    </p>
+                  </div>
+                  <Badge variant={dt.is_active ? "success" : "secondary"}>
+                    {dt.is_active ? "Active" : "Inactive"}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+
+            {isAdmin && (
+              <form
+                onSubmit={handleCreateDocType}
+                className="space-y-3 border-t border-slate-200 pt-4"
+              >
+                <p className="text-sm font-medium text-[#111827]">
+                  Add Custom Document Type
+                </p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label htmlFor="doc-type-slug">Slug</Label>
+                    <Input
+                      id="doc-type-slug"
+                      placeholder="custom_contract"
+                      pattern="^[a-z0-9_]+$"
+                      value={docTypeSlug}
+                      onChange={(e) => setDocTypeSlug(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="doc-type-name">Display Name</Label>
+                    <Input
+                      id="doc-type-name"
+                      placeholder="Custom Contract"
+                      value={docTypeName}
+                      onChange={(e) => setDocTypeName(e.target.value)}
+                      required
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="doc-type-desc">Description</Label>
+                  <Input
+                    id="doc-type-desc"
+                    placeholder="Agreement scope, effective date, counterparty"
+                    value={docTypeDescription}
+                    onChange={(e) => setDocTypeDescription(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="doc-type-schema">Field Schema JSON</Label>
+                  <textarea
+                    id="doc-type-schema"
+                    rows={3}
+                    className="w-full rounded-md border border-slate-300 px-3 py-2 font-mono text-xs focus:border-[#004A7C] focus:outline-none"
+                    value={docTypeFieldsJson}
+                    onChange={(e) => setDocTypeFieldsJson(e.target.value)}
+                    required
+                  />
+                </div>
+                <Button type="submit" size="sm" disabled={creatingDocType}>
+                  {creatingDocType ? "Creating..." : "Create Document Type"}
+                </Button>
+              </form>
+            )}
           </CardContent>
         </Card>
       )}

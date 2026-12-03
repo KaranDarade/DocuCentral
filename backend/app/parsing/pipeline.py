@@ -129,7 +129,12 @@ def _parse_image(data: bytes, *, ocr_engine: OCREngine, enable_ocr: bool) -> lis
 def _parse_docx(data: bytes) -> list[ParsedPage]:
     from docx import Document as DocxDocument
 
-    doc = DocxDocument(io.BytesIO(data))
+    from app.documents.mime import validate_ooxml_archive
+
+    stream = io.BytesIO(data)
+    validate_ooxml_archive(stream, ext=".docx")
+    stream.seek(0)
+    doc = DocxDocument(stream)
     parts: list[str] = []
     for p in doc.paragraphs:
         if p.text.strip():
@@ -146,7 +151,12 @@ def _parse_docx(data: bytes) -> list[ParsedPage]:
 def _parse_xlsx(data: bytes) -> list[ParsedPage]:
     from openpyxl import load_workbook  # type: ignore[import-untyped]
 
-    wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    from app.documents.mime import validate_ooxml_archive
+
+    stream = io.BytesIO(data)
+    validate_ooxml_archive(stream, ext=".xlsx")
+    stream.seek(0)
+    wb = load_workbook(stream, read_only=True, data_only=True)
     pages: list[ParsedPage] = []
     try:
         for idx, sheet in enumerate(wb.worksheets, start=1):
@@ -164,7 +174,12 @@ def _parse_xlsx(data: bytes) -> list[ParsedPage]:
 def _parse_pptx(data: bytes) -> list[ParsedPage]:
     from pptx import Presentation
 
-    prs = Presentation(io.BytesIO(data))
+    from app.documents.mime import validate_ooxml_archive
+
+    stream = io.BytesIO(data)
+    validate_ooxml_archive(stream, ext=".pptx")
+    stream.seek(0)
+    prs = Presentation(stream)
     pages: list[ParsedPage] = []
     for idx, slide in enumerate(prs.slides, start=1):
         lines: list[str] = []

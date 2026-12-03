@@ -1,9 +1,12 @@
 """Document upload (two-phase upload_intents TX1/TX2), query, and reprocessing service."""
 
+import asyncio
+import tempfile
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import BinaryIO, cast
 from uuid import UUID
 
 from fastapi import UploadFile
@@ -19,7 +22,7 @@ from app.documents.models import Document, DocumentPage, DocumentStatus, Documen
 from app.documents.repository import DocumentRepository
 from app.processing.models import ProcessingJob, UploadIntentStatus
 from app.processing.repository import JobRepository
-from app.storage.backend import StorageBackend, get_storage_backend
+from app.storage.backend import LocalStorageBackend, StorageBackend, get_storage_backend
 
 
 async def _upload_file_chunks(
@@ -75,21 +78,38 @@ class DocumentService:
                 max_bytes=settings.max_upload_size_bytes,
                 content_type=upload_file.content_type,
             )
-            office_bytes: bytes | None = None
             ext = Path(clean_name).suffix.lower()
-            if (
-                stored.header_bytes.startswith(b"PK\x03\x04")
-                and ext in {".docx", ".xlsx", ".pptx"}
-                and stored.size_bytes <= 10 * 1024 * 1024
-            ):
-                office_bytes = await store.get_bytes(storage_key)
+            if stored.header_bytes.startswith(b"PK\x03\x04") and ext in {".docx", ".xlsx", ".pptx"}:
+                if isinstance(store, LocalStorageBackend):
+                    local_path = store._resolve_path(storage_key)
 
-            verified_mime = verify_uploaded_mime(
-                filename=clean_name,
-                declared_content_type=upload_file.content_type,
-                header_bytes=stored.header_bytes,
-                office_archive_bytes=office_bytes,
-            )
+                    def _verify_local_ooxml() -> str:
+                        with local_path.open("rb") as archive_fh:
+                            return verify_uploaded_mime(
+                                filename=clean_name,
+                                declared_content_type=upload_file.content_type,
+                                header_bytes=stored.header_bytes,
+                                office_archive_stream=archive_fh,
+                            )
+
+                    verified_mime = await asyncio.to_thread(_verify_local_ooxml)
+                else:
+                    with tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024) as spool:
+                        async for chunk in store.open_stream(storage_key):
+                            spool.write(chunk)
+                        verified_mime = await asyncio.to_thread(
+                            verify_uploaded_mime,
+                            filename=clean_name,
+                            declared_content_type=upload_file.content_type,
+                            header_bytes=stored.header_bytes,
+                            office_archive_stream=cast(BinaryIO, spool),
+                        )
+            else:
+                verified_mime = verify_uploaded_mime(
+                    filename=clean_name,
+                    declared_content_type=upload_file.content_type,
+                    header_bytes=stored.header_bytes,
+                )
         except Exception as exc:
             await store.delete(storage_key)
             await set_tenant_context(db, organization_id)

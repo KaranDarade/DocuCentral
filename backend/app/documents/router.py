@@ -163,8 +163,11 @@ async def download_document(
     encoded_name = quote(doc.original_filename)
     headers = {
         "Content-Disposition": f"{disp}; filename*=UTF-8''{encoded_name}",
-        "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self'; object-src 'self'",
+        "Content-Security-Policy": (
+            "sandbox; default-src 'none'; frame-ancestors 'self'; img-src 'self'; object-src 'self'"
+        ),
         "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "SAMEORIGIN" if inline_allowed else "DENY",
     }
     return StreamingResponse(stream, media_type=ver.mime_type, headers=headers)
 

@@ -288,6 +288,18 @@ export interface NotificationPreferenceSchema {
   notify_on_workflow: boolean;
 }
 
+export interface DocumentTypeResponse {
+  id: string;
+  organization_id: string;
+  slug: string;
+  name: string;
+  description: string;
+  field_schema: Record<string, unknown>[];
+  validation_rules: Record<string, unknown>[];
+  is_active: boolean;
+  created_at: string;
+}
+
 export interface EvalDatasetResponse {
   id: string;
   name: string;

@@ -2,10 +2,10 @@
 
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, RefreshCw, Trash2 } from "lucide-react";
-import { apiFetch, ApiError } from "@/lib/api-client";
+import { apiFetch, apiFetchBlob, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
 import type {
   DocumentDetailResponse,
@@ -33,6 +33,19 @@ export default function DocumentDetailPage() {
   const [tab, setTab] = useState<"pages" | "extraction" | "preview">("extraction");
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewMime, setPreviewMime] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+
+  const INLINE_PREVIEW_MIMES = new Set([
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "text/plain",
+  ]);
 
   const detailQuery = useQuery({
     queryKey: ["org", "document", activeOrgId, docId],
@@ -86,15 +99,92 @@ export default function DocumentDetailPage() {
     }
   }
 
+  const doc = detailQuery.data ?? null;
+  const canInlinePreview = Boolean(doc && INLINE_PREVIEW_MIMES.has(doc.mime_type));
+
+  useEffect(() => {
+    if (tab !== "preview" || !doc || !activeOrgId || !canInlinePreview) {
+      return;
+    }
+    let active = true;
+    let createdUrl: string | null = null;
+    setPreviewLoading(true);
+    setPreviewError(null);
+    setPreviewUrl(null);
+
+    apiFetchBlob(`/api/v1/documents/${doc.id}/download?inline=true`)
+      .then(({ blob, contentType }) => {
+        if (!active) return;
+        createdUrl = URL.createObjectURL(blob);
+        setPreviewUrl(createdUrl);
+        setPreviewMime(contentType ?? doc.mime_type);
+      })
+      .catch((error) => {
+        if (!active) return;
+        if (error instanceof ApiError && error.status === 401) {
+          router.replace("/login");
+          return;
+        }
+        setPreviewError(
+          error instanceof ApiError
+            ? error.message
+            : "Unable to load inline preview.",
+        );
+      })
+      .finally(() => {
+        if (active) setPreviewLoading(false);
+      });
+
+    return () => {
+      active = false;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+      setPreviewUrl(null);
+    };
+  }, [tab, doc, activeOrgId, canInlinePreview, router]);
+
   if (detailQuery.isLoading) {
     return <p className="text-sm text-slate-500">Loading document...</p>;
   }
 
-  if (detailQuery.isError || !detailQuery.data) {
+  if (detailQuery.isError || !doc) {
     return <Alert variant="error">Document not found or inaccessible.</Alert>;
   }
 
-  const doc = detailQuery.data;
+  async function handleDownload() {
+    if (!doc) return;
+    setErr(null);
+    setDownloading(true);
+    let objectUrl: string | null = null;
+    try {
+      const { blob, filename } = await apiFetchBlob(
+        `/api/v1/documents/${doc.id}/download`,
+      );
+      objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = filename || doc.original_filename || "document";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        router.replace("/login");
+        return;
+      }
+      setErr(
+        error instanceof ApiError
+          ? error.message
+          : "Failed to download document.",
+      );
+    } finally {
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+      setDownloading(false);
+    }
+  }
 
   return (
     <div className="space-y-6">
@@ -121,12 +211,15 @@ export default function DocumentDetailPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <a href={`/api/v1/documents/${doc.id}/download`} download>
-            <Button variant="outline" size="sm">
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              Download
-            </Button>
-          </a>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleDownload}
+            disabled={downloading}
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            {downloading ? "Downloading..." : "Download"}
+          </Button>
           <Button variant="outline" size="sm" onClick={handleReprocess}>
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
             Reprocess
@@ -193,7 +286,9 @@ export default function DocumentDetailPage() {
                           <Badge variant={f.is_verified ? "success" : "secondary"}>
                             {f.is_verified
                               ? "Verified"
-                              : `${Math.round(f.raw_confidence * 100)}%`}
+                              : f.calibrated_confidence !== null
+                                ? `${Math.round(f.calibrated_confidence * 100)}% cal`
+                                : `${Math.round(f.raw_confidence * 100)}% raw`}
                           </Badge>
                           {f.source_page && (
                             <span className="text-xs text-slate-400">
@@ -283,11 +378,41 @@ export default function DocumentDetailPage() {
       {tab === "preview" && (
         <Card>
           <CardContent className="p-4">
-            <iframe
-              title={doc.title}
-              src={`/api/v1/documents/${doc.id}/download?inline=true`}
-              className="h-[640px] w-full rounded border border-slate-200"
-            />
+            {!canInlinePreview ? (
+              <div className="space-y-3">
+                <Alert variant="info">
+                  Inline browser preview is restricted to PDF, plain text, and
+                  safe image formats ({doc.mime_type} must be downloaded).
+                </Alert>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleDownload}
+                  disabled={downloading}
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  Download Original File
+                </Button>
+              </div>
+            ) : previewLoading ? (
+              <p className="text-sm text-slate-500">Loading preview...</p>
+            ) : previewError ? (
+              <Alert variant="error">{previewError}</Alert>
+            ) : previewUrl && previewMime?.startsWith("image/") ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={previewUrl}
+                alt={doc.title}
+                className="max-h-[640px] rounded border border-slate-200 object-contain"
+              />
+            ) : previewUrl ? (
+              <iframe
+                title={doc.title}
+                src={previewUrl}
+                sandbox={previewMime === "application/pdf" ? undefined : ""}
+                className="h-[640px] w-full rounded border border-slate-200"
+              />
+            ) : null}
           </CardContent>
         </Card>
       )}
