@@ -1,0 +1,103 @@
+# Production-like Remote Staging Overlay
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.staging.yml up -d --build
+# Requires .env populated with strong SECRET_KEY, managed/staging passwords,
+# STAGING_DOMAIN, CORS_ORIGINS, FRONTEND_URL, S3_*, SMTP_*, and selected AI_PROVIDER secrets.
+
+services:
+  db:
+    ports: []
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  backend:
+    ports: []
+    expose:
+      - "8000"
+    environment:
+      APP_ENV: production
+      SESSION_COOKIE_SECURE: "true"
+      TRUST_PROXY_HEADERS: "true"
+      WEBHOOK_ALLOW_PRIVATE_IPS: "false"
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS to exact https:// staging origin JSON list}
+      FRONTEND_URL: ${FRONTEND_URL:?Set FRONTEND_URL to exact https:// staging origin}
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  worker:
+    environment:
+      APP_ENV: production
+      SESSION_COOKIE_SECURE: "true"
+      TRUST_PROXY_HEADERS: "true"
+      WEBHOOK_ALLOW_PRIVATE_IPS: "false"
+      WORKER_MAX_CONCURRENT_JOBS: ${WORKER_MAX_CONCURRENT_JOBS:-4}
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  frontend:
+    ports: []
+    expose:
+      - "3000"
+    environment:
+      BACKEND_INTERNAL_URL: http://backend:8000
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  proxy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    depends_on:
+      frontend:
+        condition: service_started
+      backend:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      STAGING_DOMAIN: ${STAGING_DOMAIN:-localhost}
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  caddy_data:
+  caddy_config:

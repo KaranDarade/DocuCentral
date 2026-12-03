@@ -20,11 +20,14 @@
    ```bash
    uv run alembic upgrade head
    ```
-6. Start API and Worker independently:
+7. Start API and Worker independently:
    - API: `uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000`
    - Worker: `python -m app.processing.worker`
 
-## 3. Verification & Rollback
+## 3. Verification, Storage Integrity & Rollback
 - Health probes: `GET /health` (liveness) and `GET /health/ready` (PostgreSQL connectivity).
+- Smoke check script: `BASE_URL="https://<your-host>" ./deploy/scripts/staging-smoke.sh`.
+- Cross-check DB metadata vs S3/local objects (including SHA-256 digests): `uv run python -m app.storage.recovery --verify-checksums`.
+- Audit/cutover RAG embedding index models safely: `uv run python -m app.rag.reindex`.
 - Rollback one schema revision: `uv run alembic downgrade -1`.
-- Backup PostgreSQL nightly (`pg_dump --format=custom`) and snapshot the object store / `pgdata` volume at `/var/lib/postgresql`.
+- Backup PostgreSQL nightly (`pg_dump --format=custom`) with S3 versioning & encryption enabled; follow [STAGING_ARCHITECTURE.md](STAGING_ARCHITECTURE.md) for coordinated Postgres + object-storage restore verification.
