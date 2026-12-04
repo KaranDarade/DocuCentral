@@ -1,0 +1,209 @@
+"""Database repository for organizations and memberships."""
+
+from uuid import UUID
+
+from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth.models import Session, User
+from app.organizations.models import Organization, OrganizationInvite, OrganizationMember
+
+
+class OrganizationRepository:
+    """Data-access layer for organizations and organization_members."""
+
+    @staticmethod
+    async def get_by_slug(session: AsyncSession, slug: str) -> Organization | None:
+        stmt = select(Organization).where(Organization.slug == slug)
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    async def create_org(session: AsyncSession, *, name: str, slug: str) -> Organization:
+        org = Organization(name=name.strip(), slug=slug)
+        session.add(org)
+        await session.flush()
+        return org
+
+    @staticmethod
+    async def add_member(
+        session: AsyncSession,
+        *,
+        organization_id: UUID,
+        user_id: UUID,
+        role: str,
+    ) -> OrganizationMember:
+        member = OrganizationMember(
+            organization_id=organization_id,
+            user_id=user_id,
+            role=role,
+        )
+        session.add(member)
+        await session.flush()
+        return member
+
+    @staticmethod
+    async def list_user_orgs(
+        session: AsyncSession, user_id: UUID
+    ) -> list[tuple[Organization, str]]:
+        stmt = (
+            select(Organization, OrganizationMember.role)
+            .join(OrganizationMember, OrganizationMember.organization_id == Organization.id)
+            .where(OrganizationMember.user_id == user_id)
+            .order_by(Organization.created_at.asc())
+        )
+        rows = (await session.execute(stmt)).all()
+        return [(r[0], r[1]) for r in rows]
+
+    @staticmethod
+    async def list_members(
+        session: AsyncSession, organization_id: UUID
+    ) -> list[tuple[OrganizationMember, User]]:
+        stmt = (
+            select(OrganizationMember, User)
+            .join(User, User.id == OrganizationMember.user_id)
+            .where(OrganizationMember.organization_id == organization_id)
+            .order_by(OrganizationMember.created_at.asc())
+        )
+        rows = (await session.execute(stmt)).all()
+        return [(r[0], r[1]) for r in rows]
+
+    @staticmethod
+    async def get_member_by_id(
+        session: AsyncSession, *, organization_id: UUID, member_id: UUID
+    ) -> OrganizationMember | None:
+        stmt = select(OrganizationMember).where(
+            OrganizationMember.id == member_id,
+            OrganizationMember.organization_id == organization_id,
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    async def get_member_by_user(
+        session: AsyncSession, *, organization_id: UUID, user_id: UUID
+    ) -> OrganizationMember | None:
+        stmt = select(OrganizationMember).where(
+            OrganizationMember.organization_id == organization_id,
+            OrganizationMember.user_id == user_id,
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    async def count_admins(session: AsyncSession, organization_id: UUID) -> int:
+        stmt = (
+            select(func.count())
+            .select_from(OrganizationMember)
+            .where(
+                OrganizationMember.organization_id == organization_id,
+                OrganizationMember.role == "admin",
+            )
+        )
+        return int((await session.execute(stmt)).scalar_one())
+
+    @staticmethod
+    async def get_member_with_user(
+        session: AsyncSession, *, organization_id: UUID, member_id: UUID
+    ) -> tuple[OrganizationMember, User] | None:
+        stmt = (
+            select(OrganizationMember, User)
+            .join(User, User.id == OrganizationMember.user_id)
+            .where(
+                OrganizationMember.id == member_id,
+                OrganizationMember.organization_id == organization_id,
+            )
+        )
+        row = (await session.execute(stmt)).first()
+        if row is None:
+            return None
+        return row[0], row[1]
+
+    @staticmethod
+    async def list_invites(
+        session: AsyncSession, organization_id: UUID
+    ) -> list[OrganizationInvite]:
+        stmt = (
+            select(OrganizationInvite)
+            .where(OrganizationInvite.organization_id == organization_id)
+            .order_by(OrganizationInvite.created_at.desc())
+        )
+        return list((await session.execute(stmt)).scalars().all())
+
+    @staticmethod
+    async def get_active_invite_for_email(
+        session: AsyncSession, *, organization_id: UUID, email: str
+    ) -> OrganizationInvite | None:
+        stmt = select(OrganizationInvite).where(
+            OrganizationInvite.organization_id == organization_id,
+            OrganizationInvite.email == email.lower(),
+            OrganizationInvite.accepted_at.is_(None),
+            OrganizationInvite.revoked_at.is_(None),
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    async def get_invite_by_id(
+        session: AsyncSession, *, organization_id: UUID, invite_id: UUID
+    ) -> OrganizationInvite | None:
+        stmt = select(OrganizationInvite).where(
+            OrganizationInvite.id == invite_id,
+            OrganizationInvite.organization_id == organization_id,
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    async def create_invite(
+        session: AsyncSession,
+        *,
+        organization_id: UUID,
+        email: str,
+        role: str,
+        token_hash: str,
+        invited_by_user_id: UUID,
+        expires_at: object,
+    ) -> OrganizationInvite:
+        invite = OrganizationInvite(
+            organization_id=organization_id,
+            email=email.lower(),
+            role=role,
+            token_hash=token_hash,
+            invited_by_user_id=invited_by_user_id,
+            expires_at=expires_at,
+        )
+        session.add(invite)
+        await session.flush()
+        return invite
+
+    @staticmethod
+    async def resolve_invite_by_token_hash(
+        session: AsyncSession, token_hash: str
+    ) -> dict[str, object] | None:
+        row = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT invite_id, organization_id, organization_name, "
+                        "email, role, expires_at, accepted_at, revoked_at "
+                        "FROM public.resolve_organization_invite(:token_hash)"
+                    ),
+                    {"token_hash": token_hash},
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    async def remove_member_and_clear_sessions(
+        session: AsyncSession, *, organization_id: UUID, member: OrganizationMember
+    ) -> None:
+        """Atomically remove membership and clear active_organization_id on affected sessions."""
+        user_id = member.user_id
+        await session.execute(delete(OrganizationMember).where(OrganizationMember.id == member.id))
+        await session.execute(
+            update(Session)
+            .where(
+                Session.user_id == user_id,
+                Session.active_organization_id == organization_id,
+            )
+            .values(active_organization_id=None)
+        )

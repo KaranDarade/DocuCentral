@@ -1,0 +1,482 @@
+"""Standalone background worker process (docucentral_worker role)."""
+
+import asyncio
+import contextlib
+import random
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+import structlog
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import Settings, get_settings
+from app.core.database import (
+    build_engine,
+    build_session_factory,
+    import_all_models,
+    set_tenant_context,
+)
+from app.core.logging import configure_logging
+from app.processing.reaper import (
+    DeleteObjectFn,
+    reconcile_expired_upload_intents,
+    run_reaper_cycle,
+    run_retention_cleanup,
+)
+from app.storage.backend import get_storage_backend
+
+logger = structlog.get_logger("docucentral.worker")
+
+
+class StaleLeaseError(RuntimeError):
+    """Raised when a worker loses its fencing token / lease mid-execution."""
+
+
+class NonRetryableJobError(RuntimeError):
+    """Raised when a job fails permanently without backoff retries."""
+
+
+@dataclass(frozen=True)
+class ClaimedJob:
+    id: int
+    organization_id: UUID
+    document_id: UUID
+    document_ver: int
+    job_type: str
+    idempotency_key: str
+    payload: dict[str, Any]
+    attempts: int
+    max_attempts: int
+    fencing_token: int
+
+
+JobHandler = Callable[[ClaimedJob], Awaitable[None]]
+
+
+async def _noop_handler(job: ClaimedJob) -> None:
+    """Explicit foundation queue smoke-test handler."""
+    logger.info("job_executed_noop", job_id=job.id, job_type=job.job_type)
+
+
+class JobWorker:
+    """Polls public.claim_next_jobs() and executes registered handlers with leases & fencing."""
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        worker_id: str,
+        lease_seconds: int = 120,
+        poll_interval: float = 5.0,
+        max_concurrent_jobs: int = 1,
+        handlers: dict[str, JobHandler] | None = None,
+        delete_object: DeleteObjectFn | None = None,
+    ) -> None:
+        import_all_models()
+        self.session_factory = session_factory
+        self.worker_id = worker_id
+        self.lease_seconds = lease_seconds
+        self.poll_interval = poll_interval
+        self.max_concurrent_jobs = max(1, max_concurrent_jobs)
+        self.handlers: dict[str, JobHandler] = {
+            "noop": _noop_handler,
+            "foundation.noop": _noop_handler,
+        }
+        if handlers:
+            self.handlers.update(handlers)
+        self.delete_object = delete_object
+
+    def register_handler(self, job_type: str, handler: JobHandler) -> None:
+        """Register or replace an async handler for a given job_type."""
+        self.handlers[job_type] = handler
+
+    async def claim_batch(self, batch_size: int = 1) -> list[ClaimedJob]:
+        """Claim pending jobs via SECURITY DEFINER public.claim_next_jobs()."""
+        async with self.session_factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        text(
+                            "SELECT id, organization_id, document_id, document_ver, "
+                            "job_type, idempotency_key, payload, attempts, "
+                            "max_attempts, fencing_token "
+                            "FROM public.claim_next_jobs(:worker_id, :batch_size, :lease_secs)"
+                        ),
+                        {
+                            "worker_id": self.worker_id,
+                            "batch_size": batch_size,
+                            "lease_secs": self.lease_seconds,
+                        },
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            await session.commit()
+            return [
+                ClaimedJob(
+                    id=int(r["id"]),
+                    organization_id=r["organization_id"],
+                    document_id=r["document_id"],
+                    document_ver=int(r["document_ver"]),
+                    job_type=str(r["job_type"]),
+                    idempotency_key=str(r["idempotency_key"]),
+                    payload=dict(r["payload"]),
+                    attempts=int(r["attempts"]),
+                    max_attempts=int(r["max_attempts"]),
+                    fencing_token=int(r["fencing_token"]),
+                )
+                for r in rows
+            ]
+
+    async def extend_lease(self, job: ClaimedJob) -> bool:
+        """Extend lease under tenant RLS guarded by fencing_token."""
+        async with self.session_factory() as session:
+            await set_tenant_context(session, job.organization_id)
+            res = await session.execute(
+                text(
+                    """
+                    UPDATE public.processing_jobs
+                    SET lease_expires_at = (
+                            pg_catalog.now() + pg_catalog.make_interval(secs => :lease_secs)
+                        ),
+                        updated_at = pg_catalog.now()
+                    WHERE id = :job_id
+                      AND locked_by = :worker_id
+                      AND fencing_token = :token
+                      AND status = 'running'
+                    """
+                ),
+                {
+                    "lease_secs": self.lease_seconds,
+                    "job_id": job.id,
+                    "worker_id": self.worker_id,
+                    "token": job.fencing_token,
+                },
+            )
+            await session.commit()
+            return (res.rowcount or 0) == 1  # type: ignore[attr-defined]
+
+    async def complete_job(self, job: ClaimedJob) -> None:
+        """Atomically mark job completed and update idempotency tombstone under RLS."""
+        async with self.session_factory() as session:
+            await set_tenant_context(session, job.organization_id)
+            res = await session.execute(
+                text(
+                    """
+                    UPDATE public.processing_jobs
+                    SET status = 'completed',
+                        locked_by = NULL,
+                        lease_expires_at = NULL,
+                        updated_at = pg_catalog.now()
+                    WHERE id = :job_id
+                      AND locked_by = :worker_id
+                      AND fencing_token = :token
+                      AND status = 'running'
+                    """
+                ),
+                {
+                    "job_id": job.id,
+                    "worker_id": self.worker_id,
+                    "token": job.fencing_token,
+                },
+            )
+            if (res.rowcount or 0) != 1:  # type: ignore[attr-defined]
+                await session.rollback()
+                raise StaleLeaseError(f"Lost fencing token {job.fencing_token} for job {job.id}")
+
+            await session.execute(
+                text(
+                    """
+                    UPDATE public.job_idempotency_keys
+                    SET status_snapshot = 'completed'
+                    WHERE organization_id = :org_id
+                      AND idempotency_key = :idem_key
+                    """
+                ),
+                {"org_id": str(job.organization_id), "idem_key": job.idempotency_key},
+            )
+            await session.commit()
+
+    async def fail_job(self, job: ClaimedJob, *, error_msg: str, retryable: bool = True) -> None:
+        """Transition job to pending (full-jitter backoff) or dead under RLS."""
+        is_dead = (not retryable) or (job.attempts >= job.max_attempts)
+        new_status = "dead" if is_dead else "pending"
+        if is_dead:
+            next_run_at = datetime.now(UTC)
+        else:
+            cap = min(3600.0, 5.0 * (2 ** max(job.attempts - 1, 0)))
+            delay = random.uniform(0.0, cap)  # noqa: S311
+            next_run_at = datetime.now(UTC) + timedelta(seconds=delay)
+
+        async with self.session_factory() as session:
+            await set_tenant_context(session, job.organization_id)
+            res = await session.execute(
+                text(
+                    """
+                    UPDATE public.processing_jobs
+                    SET status = :new_status,
+                        run_at = :run_at,
+                        locked_by = NULL,
+                        lease_expires_at = NULL,
+                        last_error = :err,
+                        updated_at = pg_catalog.now()
+                    WHERE id = :job_id
+                      AND locked_by = :worker_id
+                      AND fencing_token = :token
+                      AND status = 'running'
+                    """
+                ),
+                {
+                    "new_status": new_status,
+                    "run_at": next_run_at,
+                    "err": error_msg[:4000],
+                    "job_id": job.id,
+                    "worker_id": self.worker_id,
+                    "token": job.fencing_token,
+                },
+            )
+            if (res.rowcount or 0) == 1 and is_dead:  # type: ignore[attr-defined]
+                await session.execute(
+                    text(
+                        """
+                        UPDATE public.job_idempotency_keys
+                        SET status_snapshot = 'dead'
+                        WHERE organization_id = :org_id
+                          AND idempotency_key = :idem_key
+                        """
+                    ),
+                    {"org_id": str(job.organization_id), "idem_key": job.idempotency_key},
+                )
+                await session.execute(
+                    text(
+                        """
+                        UPDATE public.documents
+                        SET status = 'failed'::public.document_status,
+                            last_error = :err,
+                            updated_at = pg_catalog.now()
+                        WHERE id = :doc_id
+                          AND organization_id = :org_id
+                          AND status NOT IN ('approved', 'validated', 'archived')
+                        """
+                    ),
+                    {
+                        "err": error_msg[:4000],
+                        "doc_id": str(job.document_id),
+                        "org_id": str(job.organization_id),
+                    },
+                )
+                logger.error(
+                    "worker_job_dead",
+                    job_id=job.id,
+                    job_type=job.job_type,
+                    document_id=str(job.document_id),
+                    attempts=job.attempts,
+                    error=error_msg[:500],
+                )
+            elif (res.rowcount or 0) == 1:  # type: ignore[attr-defined]
+                logger.warning(
+                    "worker_job_retry_scheduled",
+                    job_id=job.id,
+                    job_type=job.job_type,
+                    document_id=str(job.document_id),
+                    attempts=job.attempts,
+                    max_attempts=job.max_attempts,
+                    next_run_at=next_run_at.isoformat(),
+                )
+            await session.commit()
+
+    async def _heartbeat_loop(self, job: ClaimedJob, work_task: asyncio.Task[None]) -> None:
+        interval = max(5.0, self.lease_seconds / 3.0)
+        while True:
+            await asyncio.sleep(interval)
+            ok = await self.extend_lease(job)
+            if not ok:
+                logger.warning(
+                    "worker_lease_lost",
+                    job_id=job.id,
+                    fencing_token=job.fencing_token,
+                )
+                work_task.cancel()
+                return
+
+    async def process_one(self, job: ClaimedJob) -> None:
+        """Execute a single claimed job with heartbeat and fencing protection."""
+        work_task = asyncio.current_task()
+        assert work_task is not None
+        hb = asyncio.create_task(self._heartbeat_loop(job, work_task))
+        handler = self.handlers.get(job.job_type)
+        try:
+            if handler is None:
+                raise NonRetryableJobError(f"No handler registered for job_type={job.job_type!r}")
+            await handler(job)
+            await self.complete_job(job)
+        except (asyncio.CancelledError, StaleLeaseError):
+            raise
+        except NonRetryableJobError as exc:
+            logger.error(
+                "worker_job_failed_nonretryable",
+                job_id=job.id,
+                job_type=job.job_type,
+                document_id=str(job.document_id),
+                attempts=job.attempts,
+                error=str(exc),
+            )
+            await self.fail_job(job, error_msg=str(exc), retryable=False)
+        except Exception as exc:
+            logger.exception(
+                "worker_job_failed",
+                job_id=job.id,
+                job_type=job.job_type,
+                document_id=str(job.document_id),
+                attempts=job.attempts,
+                max_attempts=job.max_attempts,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            await self.fail_job(job, error_msg=f"{type(exc).__name__}: {exc}", retryable=True)
+        finally:
+            hb.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await hb
+
+    async def run_maintenance(self) -> None:
+        """Run reaper, upload-intent storage reconciler, and retention cleanup."""
+        async with self.session_factory() as session:
+            for stage, coro_fn in (
+                ("reap_expired_leases", lambda: run_reaper_cycle(session)),
+                (
+                    "reconcile_upload_intents",
+                    lambda: reconcile_expired_upload_intents(
+                        session,
+                        worker_id=self.worker_id,
+                        delete_object=self.delete_object,
+                    ),
+                ),
+                ("retention_cleanup", lambda: run_retention_cleanup(session)),
+            ):
+                try:
+                    await coro_fn()
+                except Exception:
+                    await session.rollback()
+                    logger.exception(
+                        "worker_maintenance_failed",
+                        stage=stage,
+                        worker_id=self.worker_id,
+                    )
+                    raise
+
+    async def run_once(self, *, include_maintenance: bool = True) -> int:
+        """Claim and execute up to max_concurrent_jobs concurrently. Returns claimed count."""
+        if include_maintenance:
+            await self.run_maintenance()
+
+        jobs = await self.claim_batch(batch_size=self.max_concurrent_jobs)
+        if not jobs:
+            return 0
+
+        if len(jobs) == 1:
+            await self.process_one(jobs[0])
+        else:
+            results = await asyncio.gather(
+                *(self.process_one(j) for j in jobs),
+                return_exceptions=True,
+            )
+            for job, result in zip(jobs, results, strict=True):
+                if isinstance(result, Exception) and not isinstance(result, StaleLeaseError):
+                    logger.warning("worker_job_exception", job_id=job.id, error=str(result))
+        return len(jobs)
+
+
+async def run_worker_forever(
+    settings: Settings | None = None,
+    *,
+    handlers: dict[str, JobHandler] | None = None,
+    delete_object: DeleteObjectFn | None = None,
+    stop_event: asyncio.Event | None = None,
+) -> None:
+    cfg = settings or get_settings()
+    configure_logging(debug=cfg.debug)
+    import_all_models()
+    db_url = cfg.worker_database_url or cfg.database_url
+    engine = build_engine(
+        db_url,
+        pool_size=max(2, cfg.worker_max_concurrent_jobs + 1),
+        max_overflow=2,
+    )
+    factory = build_session_factory(engine)
+    storage = get_storage_backend(cfg)
+    worker = JobWorker(
+        factory,
+        worker_id=cfg.worker_id,
+        lease_seconds=cfg.worker_lease_seconds,
+        poll_interval=cfg.worker_poll_interval_seconds,
+        max_concurrent_jobs=cfg.worker_max_concurrent_jobs,
+        handlers=handlers,
+        delete_object=delete_object or storage.delete,
+    )
+    if handlers is None:
+        from app.ai.providers import get_ai_provider
+        from app.extraction.worker_handler import handle_classify_extract
+        from app.parsing.worker_handler import handle_parse_document
+        from app.rag.worker_handler import handle_index_document
+        from app.workflows.service import WorkflowService
+
+        ai_provider = get_ai_provider(cfg)
+        worker.register_handler(
+            "parse_document",
+            lambda job: handle_parse_document(job, session_factory=factory, storage=storage),
+        )
+        worker.register_handler(
+            "classify_extract",
+            lambda job: handle_classify_extract(
+                job, session_factory=factory, ai_provider=ai_provider, settings=cfg
+            ),
+        )
+        worker.register_handler(
+            "index_document",
+            lambda job: handle_index_document(
+                job, session_factory=factory, ai_provider=ai_provider
+            ),
+        )
+        worker.register_handler(
+            "deliver_webhook",
+            lambda job: WorkflowService.execute_webhook_delivery_job(
+                job, session_factory=factory, settings=cfg
+            ),
+        )
+    logger.info(
+        "worker_started",
+        worker_id=cfg.worker_id,
+        max_concurrent_jobs=cfg.worker_max_concurrent_jobs,
+    )
+    last_maintenance = 0.0
+    try:
+        while stop_event is None or not stop_event.is_set():
+            now = time.monotonic()
+            if (now - last_maintenance) >= cfg.worker_reaper_interval_seconds:
+                try:
+                    await worker.run_maintenance()
+                except Exception:
+                    logger.exception("worker_maintenance_cycle_failed", worker_id=cfg.worker_id)
+                finally:
+                    last_maintenance = time.monotonic()
+            processed = await worker.run_once(include_maintenance=False)
+            if processed == 0:
+                if stop_event is None:
+                    await asyncio.sleep(cfg.worker_poll_interval_seconds)
+                else:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            stop_event.wait(), timeout=cfg.worker_poll_interval_seconds
+                        )
+    finally:
+        await engine.dispose()
+
+
+if __name__ == "__main__":
+    asyncio.run(run_worker_forever())

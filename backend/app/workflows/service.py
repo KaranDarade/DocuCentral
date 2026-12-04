@@ -1,0 +1,434 @@
+"""Workflow execution engine evaluating conditions, notifications, tagging, and signed webhooks."""
+
+import asyncio
+import hashlib
+import json
+import uuid
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
+
+import httpx
+import structlog
+from sqlalchemy import desc, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import Settings
+from app.core.database import set_tenant_context
+from app.core.exceptions import BadRequestError
+from app.documents.models import Document
+from app.notifications.models import Notification
+from app.processing.repository import JobRepository
+from app.workflows.models import WebhookDelivery, WorkflowExecution, WorkflowRule
+from app.workflows.ssrf import sign_webhook_payload, validate_webhook_url
+
+if TYPE_CHECKING:
+    from app.processing.worker import ClaimedJob
+
+logger = structlog.get_logger("docucentral.workflows")
+
+
+def _matches_condition(condition: dict[str, Any], event_data: dict[str, Any]) -> bool:
+    if not condition:
+        return True
+    req_type = condition.get("document_type_slug")
+    if req_type and event_data.get("document_type_slug") != req_type:
+        return False
+    req_status = condition.get("document_status")
+    return not (req_status and event_data.get("status") != req_status)
+
+
+class WorkflowService:
+    """Evaluates active tenant workflow rules on document/review domain events."""
+
+    @staticmethod
+    async def list_rules(db: AsyncSession, *, organization_id: UUID) -> list[WorkflowRule]:
+        return list(
+            (
+                await db.execute(
+                    select(WorkflowRule)
+                    .where(WorkflowRule.organization_id == organization_id)
+                    .order_by(desc(WorkflowRule.created_at))
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    @staticmethod
+    async def list_executions(
+        db: AsyncSession, *, organization_id: UUID, limit: int = 50
+    ) -> list[WorkflowExecution]:
+        return list(
+            (
+                await db.execute(
+                    select(WorkflowExecution)
+                    .where(WorkflowExecution.organization_id == organization_id)
+                    .order_by(desc(WorkflowExecution.created_at))
+                    .limit(limit)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    @staticmethod
+    async def list_webhook_deliveries(
+        db: AsyncSession, *, organization_id: UUID, limit: int = 50
+    ) -> list[WebhookDelivery]:
+        return list(
+            (
+                await db.execute(
+                    select(WebhookDelivery)
+                    .where(WebhookDelivery.organization_id == organization_id)
+                    .order_by(desc(WebhookDelivery.created_at))
+                    .limit(limit)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    @staticmethod
+    async def dispatch_event(
+        db: AsyncSession,
+        *,
+        organization_id: UUID,
+        trigger_event: str,
+        document: Document | None,
+        event_data: dict[str, Any],
+        settings: Settings,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> list[WorkflowExecution]:
+        rules = list(
+            (
+                await db.execute(
+                    select(WorkflowRule).where(
+                        WorkflowRule.organization_id == organization_id,
+                        WorkflowRule.trigger_event == trigger_event,
+                        WorkflowRule.is_active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        executions: list[WorkflowExecution] = []
+
+        for rule in rules:
+            if not _matches_condition(rule.condition_json, event_data):
+                continue
+
+            exe_id = uuid.uuid4()
+            actions_taken: list[str] = []
+            err_msg: str | None = None
+            has_queued_webhook = False
+
+            for action_idx, action in enumerate(rule.actions_json):
+                kind = str(action.get("type", ""))
+                if kind == "notify":
+                    title = str(action.get("title") or f"Workflow: {rule.name}")[:200]
+                    doc_label = document.title if document else ""
+                    body = str(action.get("body") or f"Triggered by {trigger_event}: {doc_label}")
+                    link_path = f"/documents/{document.id}" if document else None
+                    db.add(
+                        Notification(
+                            organization_id=organization_id,
+                            user_id=None,
+                            kind=f"workflow.{trigger_event}",
+                            title=title,
+                            body=body,
+                            link_path=link_path,
+                        )
+                    )
+                    actions_taken.append("notify")
+
+                elif kind == "add_tag" and document is not None:
+                    tag = str(action.get("tag", "")).strip()
+                    if tag and tag not in document.tags:
+                        document.tags = [*document.tags, tag]
+                    actions_taken.append(f"add_tag:{tag}")
+
+                elif kind == "webhook":
+                    target_url = str(action.get("url", "")).strip()
+                    payload = {
+                        "event": trigger_event,
+                        "execution_id": str(exe_id),
+                        "organization_id": str(organization_id),
+                        "document_id": str(document.id) if document else None,
+                        "data": event_data,
+                    }
+                    try:
+                        validated_url = validate_webhook_url(
+                            target_url, allow_private_ips=settings.webhook_allow_private_ips
+                        )
+                    except Exception as exc:
+                        err_msg = f"{type(exc).__name__}: {exc}"
+                        logger.warning(
+                            "workflow_webhook_validation_failed",
+                            organization_id=str(organization_id),
+                            workflow_rule_id=str(rule.id),
+                            error=err_msg[:300],
+                        )
+                        db.add(
+                            WebhookDelivery(
+                                organization_id=organization_id,
+                                workflow_rule_id=rule.id,
+                                target_url=target_url[:500],
+                                event_type=trigger_event,
+                                payload_json=payload,
+                                response_status=None,
+                                success=False,
+                                error_message=err_msg[:1000],
+                            )
+                        )
+                        actions_taken.append("webhook:rejected")
+                        continue
+
+                    if http_client is not None:
+                        delivery_key = f"{exe_id}:{action_idx}"
+                        status_code, ok, inline_err = await WorkflowService._post_signed_webhook(
+                            validated_url=validated_url,
+                            payload=payload,
+                            secret_key=settings.secret_key,
+                            delivery_key=delivery_key,
+                            http_client=http_client,
+                        )
+                        if inline_err is not None and status_code is None:
+                            err_msg = inline_err
+                        db.add(
+                            WebhookDelivery(
+                                organization_id=organization_id,
+                                workflow_rule_id=rule.id,
+                                target_url=validated_url[:500],
+                                event_type=trigger_event,
+                                payload_json=payload,
+                                response_status=status_code,
+                                success=ok,
+                                error_message=inline_err[:1000] if inline_err else None,
+                            )
+                        )
+                        wh_status_label = (
+                            f"webhook:{status_code}"
+                            if status_code is not None
+                            else "webhook:failed"
+                        )
+                        actions_taken.append(wh_status_label)
+                    else:
+                        idem_digest = hashlib.sha256(
+                            f"{exe_id}:{action_idx}:{validated_url}".encode()
+                        ).hexdigest()[:32]
+                        await JobRepository.enqueue_idempotent(
+                            db,
+                            organization_id=organization_id,
+                            document_id=document.id if document else exe_id,
+                            document_ver=1,
+                            job_type="deliver_webhook",
+                            content_sha256=idem_digest,
+                            payload={
+                                "execution_id": str(exe_id),
+                                "workflow_rule_id": str(rule.id),
+                                "document_id": str(document.id) if document else None,
+                                "trigger_event": trigger_event,
+                                "target_url": validated_url,
+                                "payload": payload,
+                            },
+                        )
+                        has_queued_webhook = True
+                        actions_taken.append("webhook:queued")
+
+            exe = WorkflowExecution(
+                id=exe_id,
+                organization_id=organization_id,
+                workflow_rule_id=rule.id,
+                document_id=document.id if document else None,
+                trigger_event=trigger_event,
+                status="failed" if err_msg else ("queued" if has_queued_webhook else "completed"),
+                actions_taken=actions_taken,
+                error_message=err_msg,
+            )
+            db.add(exe)
+            executions.append(exe)
+
+        await db.flush()
+        return executions
+
+    @staticmethod
+    async def _post_signed_webhook(
+        *,
+        validated_url: str,
+        payload: dict[str, Any],
+        secret_key: str,
+        delivery_key: str,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> tuple[int | None, bool, str | None]:
+        payload_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
+        sig = sign_webhook_payload(secret_key, payload_bytes)
+        headers = {
+            "Content-Type": "application/json",
+            "X-DocuCentral-Signature": sig,
+            "X-DocuCentral-Delivery": delivery_key,
+        }
+        try:
+            if http_client is not None:
+                resp = await http_client.post(validated_url, content=payload_bytes, headers=headers)
+            else:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    resp = await client.post(validated_url, content=payload_bytes, headers=headers)
+            ok = 200 <= resp.status_code < 300
+            return resp.status_code, ok, None if ok else f"HTTP {resp.status_code}"
+        except httpx.HTTPError as exc:
+            return None, False, f"{type(exc).__name__}: {exc}"
+
+    @staticmethod
+    async def execute_webhook_delivery_job(
+        job: "ClaimedJob",
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        settings: Settings,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        """Deliver one queued outbound webhook without holding a DB connection open."""
+        from app.processing.worker import NonRetryableJobError
+
+        raw_payload = dict(job.payload or {})
+        execution_id_str = str(raw_payload.get("execution_id") or "")
+        rule_id_str = raw_payload.get("workflow_rule_id")
+        rule_uuid = UUID(str(rule_id_str)) if rule_id_str else None
+        trigger_event = str(raw_payload.get("trigger_event") or "workflow.event")
+        target_url = str(raw_payload.get("target_url") or "").strip()
+        webhook_body = dict(raw_payload.get("payload") or {})
+
+        # TX1: Check delivery idempotency (prevent duplicate external delivery on lease retry)
+        async with session_factory() as db:
+            await set_tenant_context(db, job.organization_id)
+            already_delivered = (
+                await db.execute(
+                    select(WebhookDelivery.id)
+                    .where(
+                        WebhookDelivery.organization_id == job.organization_id,
+                        WebhookDelivery.target_url == target_url[:500],
+                        WebhookDelivery.event_type == trigger_event,
+                        WebhookDelivery.success.is_(True),
+                        WebhookDelivery.payload_json["execution_id"].astext == execution_id_str,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            await db.commit()
+        if already_delivered is not None:
+            logger.info(
+                "workflow_webhook_duplicate_skipped",
+                organization_id=str(job.organization_id),
+                execution_id=execution_id_str,
+            )
+            return
+
+        # Re-validate SSRF outside any DB transaction before network I/O
+        try:
+            validated_url = await asyncio.to_thread(
+                validate_webhook_url,
+                target_url,
+                allow_private_ips=settings.webhook_allow_private_ips,
+            )
+        except BadRequestError as exc:
+            ssrf_err = f"{type(exc).__name__}: {exc}"
+            await WorkflowService._record_webhook_attempt(
+                session_factory=session_factory,
+                organization_id=job.organization_id,
+                execution_id_str=execution_id_str,
+                rule_uuid=rule_uuid,
+                target_url=target_url[:500],
+                trigger_event=trigger_event,
+                payload=webhook_body,
+                response_status=None,
+                success=False,
+                error_message=ssrf_err,
+                final_failure=True,
+            )
+            raise NonRetryableJobError(ssrf_err) from exc
+
+        response_status, ok, err_msg = await WorkflowService._post_signed_webhook(
+            validated_url=validated_url,
+            payload=webhook_body,
+            secret_key=settings.secret_key,
+            delivery_key=job.idempotency_key,
+            http_client=http_client,
+        )
+
+        retryable = not ok and (
+            response_status is None or response_status >= 500 or response_status in {408, 429}
+        )
+        non_retryable = not ok and not retryable
+        final_failure = non_retryable or (retryable and job.attempts >= job.max_attempts)
+
+        await WorkflowService._record_webhook_attempt(
+            session_factory=session_factory,
+            organization_id=job.organization_id,
+            execution_id_str=execution_id_str,
+            rule_uuid=rule_uuid,
+            target_url=validated_url[:500],
+            trigger_event=trigger_event,
+            payload=webhook_body,
+            response_status=response_status,
+            success=ok,
+            error_message=err_msg,
+            final_failure=final_failure,
+        )
+
+        if non_retryable:
+            raise NonRetryableJobError(err_msg or "Webhook permanently rejected")
+        if retryable:
+            raise RuntimeError(err_msg or "Webhook delivery failed")
+
+    @staticmethod
+    async def _record_webhook_attempt(
+        *,
+        session_factory: async_sessionmaker[AsyncSession],
+        organization_id: UUID,
+        execution_id_str: str,
+        rule_uuid: UUID | None,
+        target_url: str,
+        trigger_event: str,
+        payload: dict[str, Any],
+        response_status: int | None,
+        success: bool,
+        error_message: str | None,
+        final_failure: bool,
+    ) -> None:
+        async with session_factory() as db:
+            await set_tenant_context(db, organization_id)
+            db.add(
+                WebhookDelivery(
+                    organization_id=organization_id,
+                    workflow_rule_id=rule_uuid,
+                    target_url=target_url,
+                    event_type=trigger_event,
+                    payload_json=payload,
+                    response_status=response_status,
+                    success=success,
+                    error_message=error_message[:1000] if error_message else None,
+                )
+            )
+            if execution_id_str:
+                try:
+                    exe_uuid = UUID(execution_id_str)
+                except ValueError:
+                    exe_uuid = None
+                if exe_uuid is not None:
+                    exe = (
+                        await db.execute(
+                            select(WorkflowExecution).where(
+                                WorkflowExecution.organization_id == organization_id,
+                                WorkflowExecution.id == exe_uuid,
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    if exe is not None:
+                        if success:
+                            exe.status = "completed"
+                            exe.error_message = None
+                        else:
+                            exe.error_message = error_message[:1000] if error_message else None
+                            if final_failure:
+                                exe.status = "failed"
+            await db.commit()
