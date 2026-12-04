@@ -10,6 +10,7 @@ import type {
   CitationItem,
   ConversationDetailResponse,
   ConversationResponse,
+  DocumentListResponse,
   SearchHitResponse,
 } from "@/types/api";
 import {
@@ -29,6 +30,8 @@ export default function ChatPage() {
   const queryClient = useQueryClient();
 
   const [selectedConvId, setSelectedConvId] = useState<string | null>(null);
+  const [scopeMode, setScopeMode] = useState<"all" | "selected">("all");
+  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   const [question, setQuestion] = useState("");
   const [searchTerm, setSearchTerm] = useState("");
   const [searchResults, setSearchResults] = useState<SearchHitResponse[]>([]);
@@ -38,6 +41,15 @@ export default function ChatPage() {
   );
   const [sending, setSending] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+
+  const docsQuery = useQuery({
+    queryKey: ["org", "documents", "chat-scope", activeOrgId],
+    queryFn: () => apiFetch<DocumentListResponse>("/api/v1/documents?limit=100"),
+    enabled: Boolean(activeOrgId),
+  });
+
+  const docs = docsQuery.data?.items ?? [];
+  const docTitleMap = new Map(docs.map((d) => [d.id, d.title]));
 
   const convsQuery = useQuery({
     queryKey: ["org", "conversations", activeOrgId],
@@ -57,13 +69,31 @@ export default function ChatPage() {
     enabled: Boolean(activeOrgId && activeConvId),
   });
 
+  function toggleScopeDoc(docId: string) {
+    setSelectedDocIds((prev) =>
+      prev.includes(docId)
+        ? prev.filter((id) => id !== docId)
+        : [...prev, docId],
+    );
+  }
+
   async function handleNewConversation() {
     setErr(null);
+    if (scopeMode === "selected" && selectedDocIds.length === 0) {
+      setErr(
+        "Select at least one document for scoped chat, or switch scope to All documents.",
+      );
+      return;
+    }
     try {
       const conv = await apiFetch<ConversationResponse>("/api/v1/conversations", {
         method: "POST",
         body: JSON.stringify({
-          title: `Knowledge Session ${new Date().toLocaleTimeString()}`,
+          title:
+            scopeMode === "selected"
+              ? `Scoped Session (${selectedDocIds.length} doc${selectedDocIds.length === 1 ? "" : "s"})`
+              : `Knowledge Session ${new Date().toLocaleTimeString()}`,
+          document_ids: scopeMode === "selected" ? selectedDocIds : [],
         }),
       });
       setSelectedConvId(conv.id);
@@ -80,11 +110,23 @@ export default function ChatPage() {
   async function handleQuickSearch(e: React.FormEvent) {
     e.preventDefault();
     if (!searchTerm.trim()) return;
+    if (scopeMode === "selected" && selectedDocIds.length === 0) {
+      setErr(
+        "Select at least one document for scoped search, or switch scope to All documents.",
+      );
+      return;
+    }
     setErr(null);
     try {
       const hits = await apiFetch<SearchHitResponse[]>("/api/v1/rag/search", {
         method: "POST",
-        body: JSON.stringify({ query: searchTerm.trim(), top_k: 5 }),
+        body: JSON.stringify({
+          query: searchTerm.trim(),
+          top_k: 5,
+          ...(scopeMode === "selected"
+            ? { document_ids: selectedDocIds }
+            : {}),
+        }),
       });
       setSearchResults(hits);
     } catch (error) {
@@ -95,6 +137,12 @@ export default function ChatPage() {
   async function handleSendQuestion(e: React.FormEvent) {
     e.preventDefault();
     if (!question.trim()) return;
+    if (!activeConvId && scopeMode === "selected" && selectedDocIds.length === 0) {
+      setErr(
+        "Select at least one document for scoped chat, or switch scope to All documents.",
+      );
+      return;
+    }
     setErr(null);
     setSending(true);
     setStreamingText("");
@@ -107,7 +155,10 @@ export default function ChatPage() {
           "/api/v1/conversations",
           {
             method: "POST",
-            body: JSON.stringify({ title: question.trim().slice(0, 60) }),
+            body: JSON.stringify({
+              title: question.trim().slice(0, 60),
+              document_ids: scopeMode === "selected" ? selectedDocIds : [],
+            }),
           },
         );
         convId = created.id;
@@ -175,7 +226,67 @@ export default function ChatPage() {
       {err && <Alert variant="error">{err}</Alert>}
 
       <div className="grid gap-6 lg:grid-cols-3">
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-sm">New Session Document Scope</CardTitle>
+              <CardDescription className="text-xs">
+                Restrict new chats and quick searches to specific non-archived
+                documents, or search across the full workspace.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={scopeMode === "all" ? "default" : "outline"}
+                  onClick={() => setScopeMode("all")}
+                >
+                  All documents
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={scopeMode === "selected" ? "default" : "outline"}
+                  onClick={() => setScopeMode("selected")}
+                >
+                  Selected ({selectedDocIds.length})
+                </Button>
+              </div>
+              {scopeMode === "selected" && (
+                <div className="max-h-44 space-y-1.5 overflow-y-auto rounded border border-slate-200 p-2">
+                  {docs.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      No active documents available in this organization.
+                    </p>
+                  ) : (
+                    docs.map((doc) => (
+                      <label
+                        key={doc.id}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-1 text-xs hover:bg-slate-50"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={selectedDocIds.includes(doc.id)}
+                            onChange={() => toggleScopeDoc(doc.id)}
+                          />
+                          <span className="truncate font-medium text-[#111827]">
+                            {doc.title}
+                          </span>
+                        </span>
+                        <Badge variant="outline" className="shrink-0">
+                          {doc.status}
+                        </Badge>
+                      </label>
+                    ))
+                  )}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
           <Card>
             <CardHeader>
               <CardTitle className="text-sm">Semantic + Keyword Search</CardTitle>
@@ -227,13 +338,25 @@ export default function ChatPage() {
                     key={c.id}
                     type="button"
                     onClick={() => setSelectedConvId(c.id)}
-                    className={`w-full rounded px-2.5 py-2 text-left text-xs font-medium ${
+                    className={`flex w-full items-center justify-between gap-2 rounded px-2.5 py-2 text-left text-xs font-medium ${
                       c.id === activeConvId
                         ? "bg-[#111827] text-white"
                         : "text-slate-700 hover:bg-slate-100"
                     }`}
                   >
-                    <p className="truncate">{c.title}</p>
+                    <span className="min-w-0 truncate">{c.title}</span>
+                    {c.document_ids && c.document_ids.length > 0 && (
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+                          c.id === activeConvId
+                            ? "bg-white/15 text-white"
+                            : "bg-slate-200 text-slate-700"
+                        }`}
+                      >
+                        {c.document_ids.length} doc
+                        {c.document_ids.length === 1 ? "" : "s"}
+                      </span>
+                    )}
                   </button>
                 ))
               )}
@@ -241,11 +364,22 @@ export default function ChatPage() {
           </Card>
         </div>
 
-        <Card className="lg:col-span-2 flex flex-col">
+        <Card className="lg:col-span-2 flex min-w-0 flex-col">
           <CardHeader>
-            <CardTitle>
-              {detailQuery.data?.title ?? "Ask Your Documents"}
-            </CardTitle>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="min-w-0 truncate">
+                {detailQuery.data?.title ?? "Ask Your Documents"}
+              </CardTitle>
+              {detailQuery.data && (
+                <Badge variant="outline">
+                  {detailQuery.data.document_ids.length > 0
+                    ? `Scoped: ${detailQuery.data.document_ids
+                        .map((id) => docTitleMap.get(id) ?? id.slice(0, 8))
+                        .join(", ")}`
+                    : "Scope: All organization documents"}
+                </Badge>
+              )}
+            </div>
             <CardDescription>
               Responses are grounded strictly in tenant-isolated chunks with
               clickable page citations.

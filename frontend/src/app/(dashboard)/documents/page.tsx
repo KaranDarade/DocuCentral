@@ -1,12 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Search, Upload } from "lucide-react";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
-import type { DocumentListResponse, DocumentResponse } from "@/types/api";
+import type {
+  DocumentListResponse,
+  DocumentResponse,
+  OrganizationResponse,
+} from "@/types/api";
 import {
   Card,
   CardContent,
@@ -23,6 +27,7 @@ import { Badge } from "@/components/ui/badge";
 export default function DocumentsPage() {
   const activeOrgId = useOrgStore((s) => s.activeOrgId);
   const queryClient = useQueryClient();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
@@ -31,6 +36,15 @@ export default function DocumentsPage() {
   const [uploading, setUploading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  const orgQuery = useQuery({
+    queryKey: ["org", "current", activeOrgId],
+    queryFn: () =>
+      apiFetch<OrganizationResponse>("/api/v1/organizations/current"),
+    enabled: Boolean(activeOrgId),
+  });
+  const canUpload =
+    orgQuery.data?.role === "admin" || orgQuery.data?.role === "reviewer";
 
   const docsQuery = useQuery({
     queryKey: ["org", "documents", activeOrgId, searchQuery, statusFilter],
@@ -64,6 +78,9 @@ export default function DocumentsPage() {
       });
       setSelectedFile(null);
       setCustomTitle("");
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
       setSuccessMsg(`Uploaded "${created.title}" and queued background processing.`);
       await queryClient.invalidateQueries({ queryKey: ["org", "documents"] });
     } catch (err) {
@@ -94,44 +111,47 @@ export default function DocumentsPage() {
       {errorMsg && <Alert variant="error">{errorMsg}</Alert>}
       {successMsg && <Alert variant="success">{successMsg}</Alert>}
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Upload Document</CardTitle>
-          <CardDescription>
-            Files undergo magic-byte inspection, SHA-256 verification, and
-            two-phase transactional ingestion.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form
-            onSubmit={handleUpload}
-            className="flex flex-wrap items-end gap-3"
-          >
-            <div className="min-w-[220px] flex-1 space-y-1.5">
-              <Label htmlFor="doc-file">Document File</Label>
-              <Input
-                id="doc-file"
-                type="file"
-                onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
-                required
-              />
-            </div>
-            <div className="min-w-[200px] flex-1 space-y-1.5">
-              <Label htmlFor="doc-title">Title (optional)</Label>
-              <Input
-                id="doc-title"
-                placeholder="e.g., Q4 Cloud Hosting Invoice"
-                value={customTitle}
-                onChange={(e) => setCustomTitle(e.target.value)}
-              />
-            </div>
-            <Button type="submit" disabled={uploading || !selectedFile}>
-              <Upload className="h-4 w-4" aria-hidden="true" />
-              {uploading ? "Uploading..." : "Upload Document"}
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
+      {canUpload && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Upload Document</CardTitle>
+            <CardDescription>
+              Files undergo magic-byte inspection, SHA-256 verification, and
+              two-phase transactional ingestion.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <form
+              onSubmit={handleUpload}
+              className="flex flex-wrap items-end gap-3"
+            >
+              <div className="min-w-[220px] flex-1 space-y-1.5">
+                <Label htmlFor="doc-file">Document File</Label>
+                <Input
+                  ref={fileInputRef}
+                  id="doc-file"
+                  type="file"
+                  onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
+                  required
+                />
+              </div>
+              <div className="min-w-[200px] flex-1 space-y-1.5">
+                <Label htmlFor="doc-title">Title (optional)</Label>
+                <Input
+                  id="doc-title"
+                  placeholder="e.g., Q4 Cloud Hosting Invoice"
+                  value={customTitle}
+                  onChange={(e) => setCustomTitle(e.target.value)}
+                />
+              </div>
+              <Button type="submit" disabled={uploading || !selectedFile}>
+                <Upload className="h-4 w-4" aria-hidden="true" />
+                {uploading ? "Uploading..." : "Upload Document"}
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardHeader>

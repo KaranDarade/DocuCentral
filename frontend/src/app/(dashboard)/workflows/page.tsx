@@ -32,6 +32,13 @@ export default function WorkflowsPage() {
   const [docTypeFilter, setDocTypeFilter] = useState("");
   const [notifyTitle, setNotifyTitle] = useState("");
   const [webhookUrl, setWebhookUrl] = useState("");
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editTriggerEvent, setEditTriggerEvent] = useState("validation.failed");
+  const [editDocTypeFilter, setEditDocTypeFilter] = useState("");
+  const [editNotifyTitle, setEditNotifyTitle] = useState("");
+  const [editWebhookUrl, setEditWebhookUrl] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -101,6 +108,78 @@ export default function WorkflowsPage() {
     }
   }
 
+  function startEditRule(rule: WorkflowRuleResponse) {
+    setErr(null);
+    setMsg(null);
+    setEditingRuleId(rule.id);
+    setEditName(rule.name);
+    setEditTriggerEvent(rule.trigger_event);
+    const slugFilter = rule.condition_json?.document_type_slug;
+    setEditDocTypeFilter(typeof slugFilter === "string" ? slugFilter : "");
+    const notifyAction = rule.actions_json.find((a) => a.type === "notify");
+    setEditNotifyTitle(
+      typeof notifyAction?.title === "string" ? notifyAction.title : "",
+    );
+    const webhookAction = rule.actions_json.find((a) => a.type === "webhook");
+    setEditWebhookUrl(
+      typeof webhookAction?.url === "string" ? webhookAction.url : "",
+    );
+  }
+
+  async function handleSaveEditRule(
+    e: React.FormEvent,
+    rule: WorkflowRuleResponse,
+  ) {
+    e.preventDefault();
+    setErr(null);
+    setMsg(null);
+    setSavingEdit(true);
+
+    const nextCondition: Record<string, unknown> = { ...rule.condition_json };
+    if (editDocTypeFilter.trim()) {
+      nextCondition.document_type_slug = editDocTypeFilter.trim();
+    } else {
+      delete nextCondition.document_type_slug;
+    }
+
+    const extraActions = rule.actions_json.filter(
+      (a) => a.type !== "notify" && a.type !== "webhook",
+    );
+    const nextActions: Array<Record<string, unknown>> = [
+      {
+        type: "notify",
+        title: editNotifyTitle.trim() || `Alert: ${editName.trim()}`,
+      },
+      ...extraActions,
+    ];
+    if (editWebhookUrl.trim()) {
+      nextActions.push({ type: "webhook", url: editWebhookUrl.trim() });
+    }
+
+    try {
+      await apiFetch<WorkflowRuleResponse>(`/api/v1/workflows/${rule.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          name: editName.trim(),
+          trigger_event: editTriggerEvent,
+          condition_json: nextCondition,
+          actions_json: nextActions,
+        }),
+      });
+      setEditingRuleId(null);
+      setMsg("Workflow rule updated.");
+      await queryClient.invalidateQueries({ queryKey: ["org", "workflows"] });
+    } catch (error) {
+      setErr(
+        error instanceof ApiError
+          ? error.message
+          : "Failed to update workflow rule.",
+      );
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
   async function handleToggle(rule: WorkflowRuleResponse) {
     setErr(null);
     try {
@@ -134,6 +213,12 @@ export default function WorkflowsPage() {
 
       {err && <Alert variant="error">{err}</Alert>}
       {msg && <Alert variant="success">{msg}</Alert>}
+      {orgQuery.isSuccess && !isAdmin && (
+        <Alert variant="info">
+          Read-only view: only organization admins can create, edit, or toggle
+          workflow rules.
+        </Alert>
+      )}
 
       {isAdmin && (
         <Card>
@@ -228,28 +313,136 @@ export default function WorkflowsPage() {
               rulesQuery.data!.map((r) => (
                 <div
                   key={r.id}
-                  className="flex items-center justify-between rounded border border-slate-200 p-3 text-sm"
+                  className="rounded border border-slate-200 p-3 text-sm space-y-3"
                 >
-                  <div>
-                    <p className="font-medium text-[#111827]">{r.name}</p>
-                    <p className="text-xs text-slate-500">
-                      Trigger: <code>{r.trigger_event}</code>
-                    </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-[#111827]">
+                        {r.name}
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        Trigger: <code>{r.trigger_event}</code>
+                        {typeof r.condition_json?.document_type_slug ===
+                          "string" &&
+                          r.condition_json.document_type_slug && (
+                            <> · Type: {r.condition_json.document_type_slug}</>
+                          )}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <Badge variant={r.is_active ? "success" : "secondary"}>
+                        {r.is_active ? "Active" : "Paused"}
+                      </Badge>
+                      {isAdmin && (
+                        <>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              editingRuleId === r.id
+                                ? setEditingRuleId(null)
+                                : startEditRule(r)
+                            }
+                          >
+                            {editingRuleId === r.id ? "Cancel" : "Edit"}
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handleToggle(r)}
+                          >
+                            {r.is_active ? "Pause" : "Enable"}
+                          </Button>
+                        </>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <Badge variant={r.is_active ? "success" : "secondary"}>
-                      {r.is_active ? "Active" : "Paused"}
-                    </Badge>
-                    {isAdmin && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => handleToggle(r)}
-                      >
-                        {r.is_active ? "Pause" : "Enable"}
-                      </Button>
-                    )}
-                  </div>
+                  {isAdmin && editingRuleId === r.id && (
+                    <form
+                      onSubmit={(e) => handleSaveEditRule(e, r)}
+                      className="grid gap-3 border-t border-slate-100 pt-3 sm:grid-cols-2"
+                    >
+                      <div className="space-y-1">
+                        <Label htmlFor={`edit-wf-name-${r.id}`}>Rule Name</Label>
+                        <Input
+                          id={`edit-wf-name-${r.id}`}
+                          required
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor={`edit-wf-trigger-${r.id}`}>
+                          Trigger Event
+                        </Label>
+                        <select
+                          id={`edit-wf-trigger-${r.id}`}
+                          value={editTriggerEvent}
+                          onChange={(e) => setEditTriggerEvent(e.target.value)}
+                          className="h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm"
+                        >
+                          <option value="validation.failed">
+                            validation.failed
+                          </option>
+                          <option value="document.extracted">
+                            document.extracted
+                          </option>
+                          <option value="review.completed">
+                            review.completed
+                          </option>
+                          <option value="document.uploaded">
+                            document.uploaded
+                          </option>
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor={`edit-wf-type-${r.id}`}>
+                          Document Type Filter
+                        </Label>
+                        <Input
+                          id={`edit-wf-type-${r.id}`}
+                          placeholder="invoice"
+                          value={editDocTypeFilter}
+                          onChange={(e) => setEditDocTypeFilter(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor={`edit-wf-notify-${r.id}`}>
+                          Notification Title
+                        </Label>
+                        <Input
+                          id={`edit-wf-notify-${r.id}`}
+                          value={editNotifyTitle}
+                          onChange={(e) => setEditNotifyTitle(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1 sm:col-span-2">
+                        <Label htmlFor={`edit-wf-webhook-${r.id}`}>
+                          Signed HTTPS Webhook URL (optional)
+                        </Label>
+                        <Input
+                          id={`edit-wf-webhook-${r.id}`}
+                          type="url"
+                          placeholder="https://hooks.example.com/docucentral"
+                          value={editWebhookUrl}
+                          onChange={(e) => setEditWebhookUrl(e.target.value)}
+                        />
+                      </div>
+                      <div className="flex items-center gap-2 sm:col-span-2">
+                        <Button type="submit" size="sm" disabled={savingEdit}>
+                          {savingEdit ? "Saving..." : "Save Rule"}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setEditingRuleId(null)}
+                        >
+                          Cancel
+                        </Button>
+                      </div>
+                    </form>
+                  )}
                 </div>
               ))
             )}

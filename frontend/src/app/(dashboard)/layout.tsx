@@ -28,7 +28,7 @@ import type {
   NotificationListResponse,
   OrganizationResponse,
 } from "@/types/api";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
@@ -191,6 +191,12 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
   }
 
   const orgs = orgsQuery.data ?? [];
+  const validOrgIds = new Set(orgs.map((o) => o.id));
+  const orgInitPending =
+    orgsQuery.isLoading ||
+    (orgsQuery.isSuccess &&
+      orgs.length > 0 &&
+      (!activeOrgId || !validOrgIds.has(activeOrgId)));
   const currentOrg = orgs.find((o) => o.id === activeOrgId) ?? null;
   const unreadCount = notifQuery.data?.unread_count ?? 0;
 
@@ -329,10 +335,12 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
                 onChange={(e) => {
                   if (e.target.value) handleSwitchOrg(e.target.value);
                 }}
-                disabled={orgs.length === 0}
-                className="h-9 rounded-md border border-slate-300 bg-white px-2.5 text-sm font-medium text-[#111827] focus:outline-none focus:ring-2 focus:ring-[#0F766E]"
+                disabled={orgsQuery.isLoading || orgs.length === 0}
+                className="h-9 max-w-[200px] truncate rounded-md border border-slate-300 bg-white px-2.5 text-sm font-medium text-[#111827] focus:outline-none focus:ring-2 focus:ring-[#0F766E] sm:max-w-xs"
               >
-                {orgs.length === 0 ? (
+                {orgsQuery.isLoading ? (
+                  <option value="">Loading organizations...</option>
+                ) : orgs.length === 0 ? (
                   <option value="">No organizations</option>
                 ) : (
                   orgs.map((org) => (
@@ -351,15 +359,21 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
           </div>
 
           <div className="flex items-center gap-2">
-            <Link href="/notifications" aria-label="Notifications inbox">
-              <Button variant="ghost" size="sm" className="relative">
-                <Bell className="h-4 w-4" aria-hidden="true" />
-                {unreadCount > 0 && (
-                  <span className="ml-1 rounded-full bg-[#0F766E] px-1.5 py-0.5 text-[10px] text-white">
-                    {unreadCount}
-                  </span>
-                )}
-              </Button>
+            <Link
+              href="/notifications"
+              aria-label="Notifications inbox"
+              className={buttonVariants({
+                variant: "ghost",
+                size: "sm",
+                className: "relative",
+              })}
+            >
+              <Bell className="h-4 w-4" aria-hidden="true" />
+              {unreadCount > 0 && (
+                <span className="ml-1 rounded-full bg-[#0F766E] px-1.5 py-0.5 text-[10px] text-white">
+                  {unreadCount}
+                </span>
+              )}
             </Link>
             <Button
               variant="outline"
@@ -405,7 +419,42 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6">{children}</main>
+        <main className="flex-1 min-w-0 overflow-x-hidden p-4 sm:p-6">
+          {orgsQuery.isError ? (
+            <Alert variant="error">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Unable to load your organizations. Please refresh or retry.
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => orgsQuery.refetch()}
+                >
+                  Retry
+                </Button>
+              </div>
+            </Alert>
+          ) : orgInitPending ? (
+            <div
+              className="space-y-4 py-4"
+              role="status"
+              aria-label="Initializing organization workspace"
+            >
+              <div className="h-6 w-52 animate-pulse rounded bg-slate-200" />
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {[0, 1, 2, 3].map((idx) => (
+                  <div
+                    key={idx}
+                    className="h-24 animate-pulse rounded-lg border border-slate-200 bg-white"
+                  />
+                ))}
+              </div>
+            </div>
+          ) : (
+            children
+          )}
+        </main>
       </div>
     </div>
   );

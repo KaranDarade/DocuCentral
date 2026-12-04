@@ -5,7 +5,7 @@ import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
-import type { ReviewWorkspaceResponse } from "@/types/api";
+import type { OrganizationResponse, ReviewWorkspaceResponse } from "@/types/api";
 import {
   Card,
   CardContent,
@@ -18,6 +18,7 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Alert } from "@/components/ui/alert";
+import { DocumentFilePreview } from "@/components/documents/document-file-preview";
 
 export default function ReviewWorkspacePage() {
   const params = useParams<{ id: string }>();
@@ -25,11 +26,21 @@ export default function ReviewWorkspacePage() {
   const activeOrgId = useOrgStore((s) => s.activeOrgId);
   const taskId = params.id;
 
+  const [sourceTab, setSourceTab] = useState<"file" | "text">("file");
   const [edits, setEdits] = useState<Record<string, string>>({});
   const [comment, setComment] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const orgQuery = useQuery({
+    queryKey: ["org", "current", activeOrgId],
+    queryFn: () =>
+      apiFetch<OrganizationResponse>("/api/v1/organizations/current"),
+    enabled: Boolean(activeOrgId),
+  });
+  const canReview =
+    orgQuery.data?.role === "admin" || orgQuery.data?.role === "reviewer";
 
   const wsQuery = useQuery({
     queryKey: ["org", "review", activeOrgId, taskId],
@@ -64,8 +75,10 @@ export default function ReviewWorkspacePage() {
         }),
       });
       setMsg(`Review marked as ${decision}.`);
+      setEdits({});
       await queryClient.invalidateQueries({ queryKey: ["org", "review"] });
       await queryClient.invalidateQueries({ queryKey: ["org", "reviews"] });
+      await queryClient.invalidateQueries({ queryKey: ["org", "documents"] });
     } catch (error) {
       setErr(
         error instanceof ApiError
@@ -77,8 +90,12 @@ export default function ReviewWorkspacePage() {
     }
   }
 
-  if (wsQuery.isLoading) {
-    return <p className="text-sm text-slate-500">Loading review workspace...</p>;
+  if (!activeOrgId || wsQuery.isLoading) {
+    return (
+      <p className="text-sm text-slate-500" role="status">
+        Loading review workspace...
+      </p>
+    );
   }
   if (wsQuery.isError || !wsQuery.data) {
     return <Alert variant="error">Review task not found.</Alert>;
@@ -86,13 +103,16 @@ export default function ReviewWorkspacePage() {
 
   const ws = wsQuery.data;
   const finalized =
-    ws.task.status === "approved" || ws.task.status === "rejected";
+    ws.task.status === "approved" ||
+    ws.task.status === "rejected" ||
+    ws.task.status === "cancelled";
+  const fieldsReadOnly = finalized || !canReview;
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-xl font-semibold text-[#111827]">
               Review: {ws.document.title}
             </h1>
@@ -111,39 +131,81 @@ export default function ReviewWorkspacePage() {
           <p className="text-xs text-slate-500">{ws.task.reason}</p>
         </div>
 
-        {!finalized && ws.task.status === "pending" && (
+        {canReview && !finalized && ws.task.status === "pending" && (
           <Button variant="outline" size="sm" onClick={handleClaim}>
             Claim Task
           </Button>
         )}
       </div>
 
-      {err && <Alert variant="error">{err}</Alert>}
-      {msg && <Alert variant="success">{msg}</Alert>}
+      {err && (
+        <Alert variant="error">
+          <span role="alert">{err}</span>
+        </Alert>
+      )}
+      {msg && (
+        <Alert variant="success">
+          <span role="status">{msg}</span>
+        </Alert>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-2">
-        <Card className="h-fit">
+        <Card className="min-w-0 h-fit">
           <CardHeader>
-            <CardTitle>Document Source Pages</CardTitle>
-            <CardDescription>
-              Extracted OCR/text pages for side-by-side verification.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="max-h-[680px] space-y-4 overflow-y-auto">
-            {ws.pages.map((p) => (
-              <div key={p.id} className="space-y-1">
-                <p className="text-xs font-semibold text-slate-500">
-                  Page {p.page_number}
-                </p>
-                <pre className="whitespace-pre-wrap rounded bg-slate-50 p-3 text-xs text-slate-800">
-                  {p.extracted_text}
-                </pre>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle>Document Evidence</CardTitle>
+                <CardDescription>
+                  Original file preview and extracted page text side-by-side.
+                </CardDescription>
               </div>
-            ))}
+              <div className="flex gap-1.5" role="tablist" aria-label="Evidence view">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={sourceTab === "file" ? "default" : "outline"}
+                  onClick={() => setSourceTab("file")}
+                >
+                  Original Preview
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={sourceTab === "text" ? "default" : "outline"}
+                  onClick={() => setSourceTab("text")}
+                >
+                  Extracted Text ({ws.pages.length})
+                </Button>
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            {sourceTab === "file" ? (
+              <DocumentFilePreview
+                documentId={ws.document.id}
+                title={ws.document.title}
+                mimeType={ws.document.mime_type}
+                originalFilename={ws.document.original_filename}
+                heightClassName="h-[580px]"
+              />
+            ) : (
+              <div className="max-h-[580px] space-y-4 overflow-y-auto">
+                {ws.pages.map((p) => (
+                  <div key={p.id} className="space-y-1">
+                    <p className="text-xs font-semibold text-slate-500">
+                      Page {p.page_number}
+                    </p>
+                    <pre className="whitespace-pre-wrap rounded bg-slate-50 p-3 text-xs text-slate-800">
+                      {p.extracted_text}
+                    </pre>
+                  </div>
+                ))}
+              </div>
+            )}
           </CardContent>
         </Card>
 
-        <div className="space-y-6">
+        <div className="min-w-0 space-y-6">
           <Card>
             <CardHeader>
               <CardTitle>Validation Checks</CardTitle>
@@ -152,9 +214,9 @@ export default function ReviewWorkspacePage() {
               {ws.validations.map((v) => (
                 <div
                   key={v.id}
-                  className="flex items-center justify-between rounded border border-slate-200 px-3 py-2 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 px-3 py-2 text-xs"
                 >
-                  <span>
+                  <span className="min-w-0">
                     <strong className="text-[#111827]">{v.rule_label}:</strong>{" "}
                     {v.message}
                   </span>
@@ -175,7 +237,7 @@ export default function ReviewWorkspacePage() {
                 const value = edits[f.field_key] ?? f.raw_value ?? "";
                 return (
                   <div key={f.id} className="space-y-1">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <Label htmlFor={`field-${f.field_key}`}>
                         {f.field_label}
                       </Label>
@@ -187,7 +249,7 @@ export default function ReviewWorkspacePage() {
                     </div>
                     <Input
                       id={`field-${f.field_key}`}
-                      disabled={finalized}
+                      disabled={fieldsReadOnly}
                       value={value}
                       onChange={(e) =>
                         setEdits((prev) => ({
@@ -204,14 +266,14 @@ export default function ReviewWorkspacePage() {
                 <Label htmlFor="review-comment">Reviewer Comment</Label>
                 <Input
                   id="review-comment"
-                  disabled={finalized}
+                  disabled={fieldsReadOnly}
                   placeholder="Optional audit note..."
                   value={comment}
                   onChange={(e) => setComment(e.target.value)}
                 />
               </div>
 
-              {!finalized && (
+              {canReview && !finalized && (
                 <div className="flex flex-wrap gap-2 pt-2">
                   <Button
                     disabled={submitting}

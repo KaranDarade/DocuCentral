@@ -11,6 +11,7 @@ import type {
   DocumentDetailResponse,
   DocumentExtractionResponse,
   DocumentPageResponse,
+  OrganizationResponse,
 } from "@/types/api";
 import {
   Card,
@@ -19,9 +20,10 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Alert } from "@/components/ui/alert";
+import { DocumentFilePreview } from "@/components/documents/document-file-preview";
 
 export default function DocumentDetailPage() {
   const params = useParams<{ id: string }>();
@@ -34,18 +36,17 @@ export default function DocumentDetailPage() {
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [previewMime, setPreviewMime] = useState<string | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
+  const [archiving, setArchiving] = useState(false);
 
-  const INLINE_PREVIEW_MIMES = new Set([
-    "application/pdf",
-    "image/png",
-    "image/jpeg",
-    "image/webp",
-    "text/plain",
-  ]);
+  const orgQuery = useQuery({
+    queryKey: ["org", "current", activeOrgId],
+    queryFn: () =>
+      apiFetch<OrganizationResponse>("/api/v1/organizations/current"),
+    enabled: Boolean(activeOrgId),
+  });
+  const canWrite =
+    orgQuery.data?.role === "admin" || orgQuery.data?.role === "reviewer";
 
   const detailQuery = useQuery({
     queryKey: ["org", "document", activeOrgId, docId],
@@ -69,6 +70,17 @@ export default function DocumentDetailPage() {
     enabled: Boolean(activeOrgId && docId),
   });
 
+  useEffect(() => {
+    if (!archiveConfirmOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && !archiving) {
+        setArchiveConfirmOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [archiveConfirmOpen, archiving]);
+
   async function handleReprocess() {
     setMsg(null);
     setErr(null);
@@ -86,68 +98,35 @@ export default function DocumentDetailPage() {
     }
   }
 
-  async function handleDelete() {
+  async function handleConfirmDelete() {
+    if (archiving) return;
     setErr(null);
+    setArchiving(true);
     try {
       await apiFetch(`/api/v1/documents/${docId}`, { method: "DELETE" });
       await queryClient.invalidateQueries({ queryKey: ["org", "documents"] });
+      await queryClient.invalidateQueries({ queryKey: ["org", "reviews"] });
+      setArchiveConfirmOpen(false);
       router.replace("/documents");
     } catch (error) {
       setErr(
         error instanceof ApiError ? error.message : "Failed to archive document.",
       );
+      setArchiveConfirmOpen(false);
+    } finally {
+      setArchiving(false);
     }
+  }
+
+  if (!activeOrgId || detailQuery.isLoading) {
+    return (
+      <p className="text-sm text-slate-500" role="status">
+        Loading document...
+      </p>
+    );
   }
 
   const doc = detailQuery.data ?? null;
-  const canInlinePreview = Boolean(doc && INLINE_PREVIEW_MIMES.has(doc.mime_type));
-
-  useEffect(() => {
-    if (tab !== "preview" || !doc || !activeOrgId || !canInlinePreview) {
-      return;
-    }
-    let active = true;
-    let createdUrl: string | null = null;
-    setPreviewLoading(true);
-    setPreviewError(null);
-    setPreviewUrl(null);
-
-    apiFetchBlob(`/api/v1/documents/${doc.id}/download?inline=true`)
-      .then(({ blob, contentType }) => {
-        if (!active) return;
-        createdUrl = URL.createObjectURL(blob);
-        setPreviewUrl(createdUrl);
-        setPreviewMime(contentType ?? doc.mime_type);
-      })
-      .catch((error) => {
-        if (!active) return;
-        if (error instanceof ApiError && error.status === 401) {
-          router.replace("/login");
-          return;
-        }
-        setPreviewError(
-          error instanceof ApiError
-            ? error.message
-            : "Unable to load inline preview.",
-        );
-      })
-      .finally(() => {
-        if (active) setPreviewLoading(false);
-      });
-
-    return () => {
-      active = false;
-      if (createdUrl) {
-        URL.revokeObjectURL(createdUrl);
-      }
-      setPreviewUrl(null);
-    };
-  }, [tab, doc, activeOrgId, canInlinePreview, router]);
-
-  if (detailQuery.isLoading) {
-    return <p className="text-sm text-slate-500">Loading document...</p>;
-  }
-
   if (detailQuery.isError || !doc) {
     return <Alert variant="error">Document not found or inaccessible.</Alert>;
   }
@@ -189,8 +168,8 @@ export default function DocumentDetailPage() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-xl font-semibold text-[#111827]">{doc.title}</h1>
             <Badge
               variant={
@@ -205,7 +184,8 @@ export default function DocumentDetailPage() {
             </Badge>
           </div>
           <p className="text-xs text-slate-500">
-            {doc.original_filename} · {doc.mime_type} · {(doc.size_bytes / 1024).toFixed(1)} KB
+            {doc.original_filename} · {doc.mime_type} ·{" "}
+            {(doc.size_bytes / 1024).toFixed(1)} KB
             {doc.document_type_slug ? ` · Type: ${doc.document_type_slug}` : ""}
           </p>
         </div>
@@ -220,21 +200,76 @@ export default function DocumentDetailPage() {
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
             {downloading ? "Downloading..." : "Download"}
           </Button>
-          <Button variant="outline" size="sm" onClick={handleReprocess}>
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            Reprocess
-          </Button>
-          <Button variant="destructive" size="sm" onClick={handleDelete}>
-            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            Archive
-          </Button>
+          {canWrite && (
+            <>
+              <Button variant="outline" size="sm" onClick={handleReprocess}>
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Reprocess
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                onClick={() => setArchiveConfirmOpen(true)}
+                disabled={archiving}
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Archive
+              </Button>
+            </>
+          )}
         </div>
       </div>
 
       {msg && <Alert variant="success">{msg}</Alert>}
       {err && <Alert variant="error">{err}</Alert>}
 
-      <div className="flex gap-2 border-b border-slate-200 pb-2">
+      {archiveConfirmOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#111827]/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="archive-dialog-title"
+        >
+          <Card className="w-full max-w-md border-slate-300 shadow-lg">
+            <CardHeader>
+              <CardTitle id="archive-dialog-title">Archive Document?</CardTitle>
+              <CardDescription>
+                This will remove the document from active repositories, search
+                indexes, and pending review queues.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="rounded border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+                <p className="font-semibold text-[#111827]">{doc.title}</p>
+                <p className="mt-0.5 text-slate-500">{doc.original_filename}</p>
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setArchiveConfirmOpen(false)}
+                  disabled={archiving}
+                  autoFocus
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  size="sm"
+                  onClick={handleConfirmDelete}
+                  disabled={archiving}
+                >
+                  {archiving ? "Archiving..." : "Confirm Archive"}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
         {(
           [
             ["extraction", "Extraction & Validation"],
@@ -251,16 +286,21 @@ export default function DocumentDetailPage() {
             {label}
           </Button>
         ))}
-        <Link href="/reviews" className="ml-auto">
-          <Button variant="outline" size="sm">
-            Go to Review Queue
-          </Button>
+        <Link
+          href="/reviews"
+          className={buttonVariants({
+            variant: "outline",
+            size: "sm",
+            className: "ml-auto",
+          })}
+        >
+          Go to Review Queue
         </Link>
       </div>
 
       {tab === "extraction" && (
         <div className="grid gap-6 lg:grid-cols-2">
-          <Card>
+          <Card className="min-w-0">
             <CardHeader>
               <CardTitle>Extracted Fields</CardTitle>
               <CardDescription>
@@ -278,11 +318,11 @@ export default function DocumentDetailPage() {
                 <div className="divide-y divide-slate-100">
                   {extractionQuery.data!.fields.map((f) => (
                     <div key={f.id} className="py-2.5 text-sm">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-[#111827]">
                           {f.field_label}
                         </span>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex shrink-0 items-center gap-1.5">
                           <Badge variant={f.is_verified ? "success" : "secondary"}>
                             {f.is_verified
                               ? "Verified"
@@ -297,7 +337,7 @@ export default function DocumentDetailPage() {
                           )}
                         </div>
                       </div>
-                      <p className="mt-0.5 font-mono text-xs text-slate-700">
+                      <p className="mt-0.5 font-mono text-xs text-slate-700 break-words">
                         {f.raw_value ?? "—"}
                       </p>
                     </div>
@@ -307,7 +347,7 @@ export default function DocumentDetailPage() {
             </CardContent>
           </Card>
 
-          <Card>
+          <Card className="min-w-0">
             <CardHeader>
               <CardTitle>Deterministic Validation</CardTitle>
               <CardDescription>
@@ -327,7 +367,7 @@ export default function DocumentDetailPage() {
                       key={v.id}
                       className="rounded-md border border-slate-200 p-3 text-sm"
                     >
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-[#111827]">
                           {v.rule_label}
                         </span>
@@ -378,41 +418,13 @@ export default function DocumentDetailPage() {
       {tab === "preview" && (
         <Card>
           <CardContent className="p-4">
-            {!canInlinePreview ? (
-              <div className="space-y-3">
-                <Alert variant="info">
-                  Inline browser preview is restricted to PDF, plain text, and
-                  safe image formats ({doc.mime_type} must be downloaded).
-                </Alert>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={handleDownload}
-                  disabled={downloading}
-                >
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Download Original File
-                </Button>
-              </div>
-            ) : previewLoading ? (
-              <p className="text-sm text-slate-500">Loading preview...</p>
-            ) : previewError ? (
-              <Alert variant="error">{previewError}</Alert>
-            ) : previewUrl && previewMime?.startsWith("image/") ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={previewUrl}
-                alt={doc.title}
-                className="max-h-[640px] rounded border border-slate-200 object-contain"
-              />
-            ) : previewUrl ? (
-              <iframe
-                title={doc.title}
-                src={previewUrl}
-                sandbox={previewMime === "application/pdf" ? undefined : ""}
-                className="h-[640px] w-full rounded border border-slate-200"
-              />
-            ) : null}
+            <DocumentFilePreview
+              documentId={doc.id}
+              title={doc.title}
+              mimeType={doc.mime_type}
+              originalFilename={doc.original_filename}
+              heightClassName="h-[640px]"
+            />
           </CardContent>
         </Card>
       )}

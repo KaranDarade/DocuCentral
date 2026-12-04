@@ -2,7 +2,7 @@
 
 **Branch:** `feature/phase-1-foundation`
 **Repository:** https://github.com/KaranDarade/DocuCentral
-**Updated:** 2026-12-03
+**Updated:** 2026-12-04
 
 ## Stage Tracker
 
@@ -19,6 +19,7 @@
 | Stage 8 | AI Ops, 70/30 Evaluation Harness & Confidence Calibration (ECE / Brier) | Complete | Deterministic 70/30 split, temperature calibration, ECE/Brier & summary verified |
 | Stage 9 | Complete Responsive Enterprise UI, Playwright E2E, Docker Worker, CI & Deployment Docs | Complete | 27 backend integration tests, 12 Vitest tests, Playwright E2E & CI checks verified |
 | Stage 10 | Production Hardening Remediation (P1/P2 Release Audit Blockers) | Complete | 39 backend Pytest + 14 Vitest + Playwright E2E (incl. preview/download/multi-tab) verified |
+| Stage 11 | Product Stabilization (`QA-01`–`QA-10`), Accessibility & Gemini 3.1 Flash-Lite Readiness | Complete | 67 backend Pytest + 21 Vitest + live Playwright E2E + 28 viewport/preservation checks passed |
 
 ## Stage 10 Production Hardening Summary
 
@@ -53,3 +54,11 @@
   - `docker compose config --quiet` (dev), `python deploy/scripts/check-staging-compose.py` (`12` fail-closed vars + ONLY `proxy` ports `80`/`443`), `ruff check` & `ruff format --check` (`102` files), `mypy app` (`87` source files), `pip-audit` (`0` known vulnerabilities).
   - Alembic `upgrade head` -> `downgrade -1` -> `upgrade head` as `docucentral_migrator`, `pytest -v` (`47/47` passed in `49.59s`, including `tests/test_staging_security.py`), plus messy LLM extraction regression test and mock-S3 large/interrupted/error/concurrent stream tests.
   - End-to-end coordinated `pg_dump --format=custom` (`163,908` bytes) + storage tree backup -> fresh DB `pg_restore` -> `app.storage.recovery --verify-checksums` (`healthy: true`) -> restored HTTP `GET /documents/{id}/download?inline=true` (`200 OK`, `X-Frame-Options: SAMEORIGIN`) -> tampered-byte corruption detection (`exit 1`) and `app.rag.reindex` dry-run / `--apply --sequence 1` (`enqueued_jobs: 1`).
+
+## Product Stabilization, Accessibility & Gemini 3.1 Flash-Lite Readiness (2026-12-04)
+
+- **Review Integrity & Soft-Delete Lifecycle (`QA-01`, `QA-04`):** Added `UnprocessableEntityError` (`422 validation_error`) and server-side schema coercion checks (`validate_field_updates_against_schema`) plus atomic pre-persistence validation in `ReviewService.submit_decision()`, updated `evaluate_validation_rules()` to fail (never silently skip) malformed non-empty numbers/dates, filtered soft-deleted documents out of `/reviews`, auto-cancelled open tasks upon `delete_document()`, and returned `409 Conflict` if claim/decision targets an archived document.
+- **Side-by-Side Preview, Scoped Chat & Editable Configs (`QA-02`, `QA-05`, `QA-08`):** Extracted shared `<DocumentFilePreview />` component reused by `/documents/[id]` and `/reviews/[id]`, added `document_ids` document scoping controls + scoped indicator to `/chat`, extended `PATCH /api/v1/workflows/{id}`, added `PATCH /api/v1/document-types/{id}` (built-in slugs locked with `403` and audit-logged), and added inline Edit forms in `/workflows` and `/settings`.
+- **Responsive Layout, Hydration Gate, RBAC & Accessibility (`QA-03`, `QA-06`, `QA-07`, `QA-09`, `QA-10`, A11y):** Eliminated `375x812` mobile overflow on `/overview`, held workspace rendering behind loading/retry gates until organization hydration completes, replaced immediate single-click delete with accessible `role="dialog"` Archive confirmation, hid Upload/Edit/Toggle controls for non-privileged roles, cleared file inputs cleanly post-upload, added word/sentence-boundary trimming in `DeterministicAIProvider._clean_snippet_excerpt()`, and replaced nested `<Link><Button>` elements with `buttonVariants()`.
+- **Gemini 3.1 Flash-Lite & Embeddings Alignment:** Updated default `GEMINI_CHAT_MODEL` to `gemini-3.1-flash-lite` across config, `.env.example`, and `docker-compose.yml`, paired with `gemini-embedding-001` (`768` dims, `x-goog-api-key` header) and verified a 15-question grounded Q&A matrix + `429` error handling via `httpx.MockTransport` (live API execution remains `BLOCKED BY CREDENTIALS` until `GEMINI_API_KEY` is supplied).
+- **Verified Post-Stabilization Results:** `ruff format --check` (`103` files), `ruff check`, `mypy app` (`87` files), `pip-audit` (`0` vulnerabilities), Alembic `upgrade` / `downgrade -1` / `upgrade`, `pytest -v` (`67/67` passed, `0` warnings on disposable Postgres 18.4), `eslint`, `tsc --noEmit`, `vitest run` (`6` files, `21/21` passed), `next build`, live Playwright Chromium E2E (`1/1` passed), and `28` viewport/hydration/a11y checks (`0` horizontal overflow across `1440x900`, `1280x800`, `768x1024`, `375x812`).

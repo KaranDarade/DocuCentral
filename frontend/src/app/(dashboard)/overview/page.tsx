@@ -20,7 +20,7 @@ import {
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Alert } from "@/components/ui/alert";
-import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
 
 export default function OverviewPage() {
   const activeOrgId = useOrgStore((s) => s.activeOrgId);
@@ -79,14 +79,15 @@ export default function OverviewPage() {
             Workflow Automation
           </p>
         </div>
-        <div className="flex gap-2">
-          <Link href="/documents">
-            <Button size="sm">Upload Document</Button>
+        <div className="flex flex-wrap gap-2">
+          <Link href="/documents" className={buttonVariants({ size: "sm" })}>
+            Upload Document
           </Link>
-          <Link href="/chat">
-            <Button variant="outline" size="sm">
-              Ask Knowledge Base
-            </Button>
+          <Link
+            href="/chat"
+            className={buttonVariants({ variant: "outline", size: "sm" })}
+          >
+            Ask Knowledge Base
           </Link>
         </div>
       </div>
@@ -149,17 +150,20 @@ export default function OverviewPage() {
       </div>
 
       <div className="grid gap-6 lg:grid-cols-2">
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
+        <Card className="min-w-0">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
               <CardTitle>Recent Documents</CardTitle>
               <CardDescription>Latest uploads and processing state.</CardDescription>
             </div>
-            <Link href="/documents" className="text-xs font-medium text-[#0F766E] hover:underline">
+            <Link
+              href="/documents"
+              className="shrink-0 text-xs font-medium text-[#0F766E] hover:underline"
+            >
               View all
             </Link>
           </CardHeader>
-          <CardContent>
+          <CardContent className="min-w-0">
             {docsQuery.isLoading ? (
               <p className="text-sm text-slate-500">Loading documents...</p>
             ) : (docsQuery.data?.items.length ?? 0) === 0 ? (
@@ -173,9 +177,9 @@ export default function OverviewPage() {
                   <Link
                     key={d.id}
                     href={`/documents/${d.id}`}
-                    className="flex items-center justify-between py-2.5 text-sm hover:bg-slate-50 px-1 rounded"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded px-1 py-2.5 text-sm hover:bg-slate-50 sm:flex-nowrap"
                   >
-                    <div className="min-w-0 pr-3">
+                    <div className="min-w-0 flex-1 pr-2">
                       <p className="truncate font-medium text-[#111827]">
                         {d.title}
                       </p>
@@ -201,19 +205,22 @@ export default function OverviewPage() {
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
+        <Card className="min-w-0">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
               <CardTitle>Review Queue</CardTitle>
               <CardDescription>
                 Documents awaiting human verification.
               </CardDescription>
             </div>
-            <Link href="/reviews" className="text-xs font-medium text-[#0F766E] hover:underline">
+            <Link
+              href="/reviews"
+              className="shrink-0 text-xs font-medium text-[#0F766E] hover:underline"
+            >
               Open queue
             </Link>
           </CardHeader>
-          <CardContent>
+          <CardContent className="min-w-0">
             {reviewsQuery.isLoading ? (
               <p className="text-sm text-slate-500">Loading review queue...</p>
             ) : (reviewsQuery.data?.length ?? 0) === 0 ? (
@@ -226,9 +233,9 @@ export default function OverviewPage() {
                   <Link
                     key={r.id}
                     href={`/reviews/${r.id}`}
-                    className="flex items-center justify-between py-2.5 text-sm hover:bg-slate-50 px-1 rounded"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded px-1 py-2.5 text-sm hover:bg-slate-50 sm:flex-nowrap"
                   >
-                    <div className="min-w-0 pr-3">
+                    <div className="min-w-0 flex-1 pr-2">
                       <p className="truncate font-medium text-[#111827]">
                         {r.document_title ?? r.document_id}
                       </p>
@@ -236,7 +243,9 @@ export default function OverviewPage() {
                         {r.reason}
                       </p>
                     </div>
-                    <Badge variant="warning">Review</Badge>
+                    <Badge variant="warning" className="shrink-0">
+                      Review
+                    </Badge>
                   </Link>
                 ))}
               </div>

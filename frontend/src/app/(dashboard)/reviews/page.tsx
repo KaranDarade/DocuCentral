@@ -14,7 +14,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { buttonVariants } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 
 export default function ReviewsPage() {
@@ -109,8 +109,11 @@ export default function ReviewsPage() {
                     >
                       {t.status}
                     </Badge>
-                    <Link href={`/reviews/${t.id}`}>
-                      <Button size="sm">Open Workspace</Button>
+                    <Link
+                      href={`/reviews/${t.id}`}
+                      className={buttonVariants({ size: "sm" })}
+                    >
+                      Open Workspace
                     </Link>
                   </div>
                 </div>

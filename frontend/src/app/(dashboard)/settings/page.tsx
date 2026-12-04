@@ -43,6 +43,19 @@ export default function SettingsPage() {
     '[{"key":"reference_number","label":"Reference Number","type":"string"}]',
   );
   const [creatingDocType, setCreatingDocType] = useState(false);
+  const [editingDocTypeId, setEditingDocTypeId] = useState<string | null>(null);
+  const [editDocTypeName, setEditDocTypeName] = useState("");
+  const [editDocTypeDescription, setEditDocTypeDescription] = useState("");
+  const [editDocTypeFieldsJson, setEditDocTypeFieldsJson] = useState("[]");
+  const [editDocTypeActive, setEditDocTypeActive] = useState(true);
+  const [savingDocType, setSavingDocType] = useState(false);
+
+  const BUILTIN_DOC_TYPE_SLUGS = new Set([
+    "invoice",
+    "contract",
+    "receipt",
+    "general_document",
+  ]);
 
   const authQuery = useQuery({
     queryKey: ["auth", "me"],
@@ -217,6 +230,66 @@ export default function SettingsPage() {
     }
   }
 
+  function startEditDocType(dt: DocumentTypeResponse) {
+    setMsg(null);
+    setErr(null);
+    setEditingDocTypeId(dt.id);
+    setEditDocTypeName(dt.name);
+    setEditDocTypeDescription(dt.description || "");
+    setEditDocTypeFieldsJson(JSON.stringify(dt.field_schema, null, 2));
+    setEditDocTypeActive(dt.is_active);
+  }
+
+  async function handleSaveDocType(
+    e: React.FormEvent,
+    dt: DocumentTypeResponse,
+  ) {
+    e.preventDefault();
+    setMsg(null);
+    setErr(null);
+    let parsedSchema: Record<string, unknown>[];
+    try {
+      const candidate = JSON.parse(editDocTypeFieldsJson) as unknown;
+      if (!Array.isArray(candidate)) {
+        throw new Error("Field schema must be a JSON array.");
+      }
+      parsedSchema = candidate as Record<string, unknown>[];
+    } catch (error) {
+      setErr(
+        error instanceof Error
+          ? error.message
+          : "Invalid JSON in field schema.",
+      );
+      return;
+    }
+
+    setSavingDocType(true);
+    try {
+      await apiFetch<DocumentTypeResponse>(`/api/v1/document-types/${dt.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          name: editDocTypeName.trim(),
+          description: editDocTypeDescription.trim(),
+          field_schema: parsedSchema,
+          is_active: editDocTypeActive,
+        }),
+      });
+      setEditingDocTypeId(null);
+      setMsg("Document type updated.");
+      await queryClient.invalidateQueries({
+        queryKey: ["org", "document-types", activeOrgId],
+      });
+    } catch (error) {
+      setErr(
+        error instanceof ApiError
+          ? error.message
+          : "Unable to update document type.",
+      );
+    } finally {
+      setSavingDocType(false);
+    }
+  }
+
   async function handleLogoutAll() {
     setMsg(null);
     setErr(null);
@@ -363,28 +436,126 @@ export default function SettingsPage() {
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="divide-y divide-slate-100">
-              {(docTypesQuery.data ?? []).map((dt) => (
-                <div
-                  key={dt.id}
-                  className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm"
-                >
-                  <div>
-                    <p className="font-medium text-[#111827]">
-                      {dt.name}{" "}
-                      <span className="font-mono text-xs text-slate-500">
-                        ({dt.slug})
-                      </span>
-                    </p>
-                    <p className="text-xs text-slate-500">
-                      {dt.description || "Custom document schema"} ·{" "}
-                      {dt.field_schema.length} fields
-                    </p>
+              {(docTypesQuery.data ?? []).map((dt) => {
+                const isBuiltIn = BUILTIN_DOC_TYPE_SLUGS.has(dt.slug);
+                const isEditing = editingDocTypeId === dt.id;
+                return (
+                  <div key={dt.id} className="py-2.5 text-sm space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-medium text-[#111827]">
+                          {dt.name}{" "}
+                          <span className="font-mono text-xs text-slate-500">
+                            ({dt.slug})
+                          </span>
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          {dt.description || "Custom document schema"} ·{" "}
+                          {dt.field_schema.length} fields
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <Badge variant="outline">
+                          {isBuiltIn ? "Built-in" : "Custom"}
+                        </Badge>
+                        <Badge variant={dt.is_active ? "success" : "secondary"}>
+                          {dt.is_active ? "Active" : "Inactive"}
+                        </Badge>
+                        {isAdmin && !isBuiltIn && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              isEditing
+                                ? setEditingDocTypeId(null)
+                                : startEditDocType(dt)
+                            }
+                          >
+                            {isEditing ? "Cancel" : "Edit"}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isAdmin && !isBuiltIn && isEditing && (
+                      <form
+                        onSubmit={(e) => handleSaveDocType(e, dt)}
+                        className="space-y-3 rounded-md border border-slate-200 bg-slate-50 p-3"
+                      >
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <Label htmlFor={`edit-dt-name-${dt.id}`}>
+                              Display Name
+                            </Label>
+                            <Input
+                              id={`edit-dt-name-${dt.id}`}
+                              value={editDocTypeName}
+                              onChange={(e) => setEditDocTypeName(e.target.value)}
+                              required
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor={`edit-dt-desc-${dt.id}`}>
+                              Description
+                            </Label>
+                            <Input
+                              id={`edit-dt-desc-${dt.id}`}
+                              value={editDocTypeDescription}
+                              onChange={(e) =>
+                                setEditDocTypeDescription(e.target.value)
+                              }
+                            />
+                          </div>
+                        </div>
+                        <div className="space-y-1">
+                          <Label htmlFor={`edit-dt-schema-${dt.id}`}>
+                            Field Schema JSON
+                          </Label>
+                          <textarea
+                            id={`edit-dt-schema-${dt.id}`}
+                            rows={4}
+                            className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs focus:border-[#004A7C] focus:outline-none"
+                            value={editDocTypeFieldsJson}
+                            onChange={(e) =>
+                              setEditDocTypeFieldsJson(e.target.value)
+                            }
+                            required
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="flex items-center gap-2 text-xs text-slate-700">
+                            <input
+                              type="checkbox"
+                              checked={editDocTypeActive}
+                              onChange={(e) =>
+                                setEditDocTypeActive(e.target.checked)
+                              }
+                            />
+                            Active for extraction &amp; classification
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <Button
+                              type="submit"
+                              size="sm"
+                              disabled={savingDocType}
+                            >
+                              {savingDocType ? "Saving..." : "Save Schema"}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setEditingDocTypeId(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        </div>
+                      </form>
+                    )}
                   </div>
-                  <Badge variant={dt.is_active ? "success" : "secondary"}>
-                    {dt.is_active ? "Active" : "Inactive"}
-                  </Badge>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {isAdmin && (

@@ -36,34 +36,50 @@ describe("Documents & FormData API client", () => {
     useOrgStore.getState().setActiveOrgId("org-1");
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(
-          JSON.stringify({
-            total: 1,
-            items: [
-              {
-                id: "doc-1",
-                organization_id: "org-1",
-                title: "Q4 Vendor Invoice",
-                original_filename: "invoice.pdf",
-                mime_type: "application/pdf",
-                size_bytes: 2048,
-                content_sha256: "abc",
-                status: "needs_review",
-                current_version: 1,
-                document_type_slug: "invoice",
-                uploaded_by_user_id: "u1",
-                tags: [],
-                metadata_json: {},
-                last_error: null,
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/api/v1/organizations/current")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: "org-1",
+                name: "Org One",
+                slug: "org-one",
+                role: "admin",
                 created_at: "2026-12-01T00:00:00Z",
-                updated_at: "2026-12-01T00:00:00Z",
-              },
-            ],
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      ),
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              total: 1,
+              items: [
+                {
+                  id: "doc-1",
+                  organization_id: "org-1",
+                  title: "Q4 Vendor Invoice",
+                  original_filename: "invoice.pdf",
+                  mime_type: "application/pdf",
+                  size_bytes: 2048,
+                  content_sha256: "abc",
+                  status: "needs_review",
+                  current_version: 1,
+                  document_type_slug: "invoice",
+                  uploaded_by_user_id: "u1",
+                  tags: [],
+                  metadata_json: {},
+                  last_error: null,
+                  created_at: "2026-12-01T00:00:00Z",
+                  updated_at: "2026-12-01T00:00:00Z",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }),
     );
 
     const qc = new QueryClient({

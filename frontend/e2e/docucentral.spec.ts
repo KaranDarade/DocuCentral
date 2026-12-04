@@ -28,6 +28,10 @@ test("full enterprise document lifecycle through browser UI", async ({
   await page.getByLabel("Notification Title").fill("Invoice Math Review Alert");
   await page.getByRole("button", { name: /create rule/i }).click();
   await expect(page.getByText("Finance Mismatch Alert")).toBeVisible();
+  await page.getByRole("button", { name: /^edit$/i }).first().click();
+  await page.locator('input[id^="edit-wf-name-"]').fill("Finance Math Alert v2");
+  await page.getByRole("button", { name: /save rule/i }).click();
+  await expect(page.getByText("Finance Math Alert v2")).toBeVisible();
 
   // 4. Upload invoice with arithmetic mismatch to trigger parsing, validation, notification, & HITL review
   await page.getByRole("link", { name: /^documents$/i }).click();
@@ -78,18 +82,28 @@ test("full enterprise document lifecycle through browser UI", async ({
     )
     .toBe(true);
 
-  // 6. Open HITL review workspace, correct total amount to 110.00, and approve
-  await page.getByRole("button", { name: /open workspace/i }).first().click();
+  // 6. Open HITL review workspace, verify side-by-side preview + 422 guard on invalid number, then approve
+  await page.getByRole("link", { name: /open workspace/i }).first().click();
   await expect(page).toHaveURL(/\/reviews\//);
+  await expect(
+    page.locator('iframe[title="Atlas Cloud Invoice #42"]'),
+  ).toBeVisible();
   const totalInput = page.locator("#field-total_amount");
   await expect(totalInput).toBeVisible();
+  await totalInput.fill("not-a-number");
+  await page.getByRole("button", { name: /save corrections/i }).click();
+  await expect(page.getByText(/valid finite number/i)).toBeVisible();
   await totalInput.fill("110.00");
   await page.getByRole("button", { name: /save corrections/i }).click();
   await expect(page.getByText(/review marked as correct/i)).toBeVisible();
 
-  // 7. Verify Knowledge Base streaming RAG chat + clickable citation
+  // 7. Verify Knowledge Base scoped document selection & streaming RAG chat + clickable citation
   await page.getByRole("link", { name: /knowledge base/i }).click();
   await expect(page).toHaveURL(/\/chat/);
+  await page.getByRole("button", { name: /selected \(0\)/i }).click();
+  await page.getByLabel(/Atlas Cloud Invoice #42/i).check();
+  await page.getByRole("button", { name: /new conversation/i }).click();
+  await expect(page.getByText(/Scoped: Atlas Cloud Invoice #42/i)).toBeVisible();
   await page.getByLabel("Ask a question").fill("What are the Atlas Cloud payment terms?");
   await page.getByRole("button", { name: /^send$/i }).click();
   await expect(
@@ -116,6 +130,10 @@ test("full enterprise document lifecycle through browser UI", async ({
   await page.getByLabel("Display Name").fill("Service Order");
   await page.getByRole("button", { name: /create document type/i }).click();
   await expect(page.getByText(/service_order/i)).toBeVisible();
+  await page.getByRole("button", { name: /^edit$/i }).first().click();
+  await page.locator('input[id^="edit-dt-name-"]').fill("Service Order Updated");
+  await page.getByRole("button", { name: /save schema/i }).click();
+  await expect(page.getByText("Service Order Updated")).toBeVisible();
 
   await page.getByRole("link", { name: /audit log/i }).click();
   await expect(page).toHaveURL(/\/audit/);
@@ -133,6 +151,14 @@ test("full enterprise document lifecycle through browser UI", async ({
   await expect(previewFrame).toBeVisible();
   const frameSrc = await previewFrame.getAttribute("src");
   expect(frameSrc).toMatch(/^blob:/);
+
+  // Archive confirmation dialog opens and Escape cancels without deleting
+  await page.getByRole("button", { name: /^archive$/i }).click();
+  await expect(
+    page.getByRole("dialog", { name: /archive document/i }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 
   // Authenticated download preserves server filename
   const [download] = await Promise.all([
