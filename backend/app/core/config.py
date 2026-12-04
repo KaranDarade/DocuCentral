@@ -115,7 +115,7 @@ class Settings(BaseSettings):
     ollama_chat_model: str = "qwen3:4b"
     ollama_embed_model: str = "nomic-embed-text:latest"
     gemini_api_key: str | None = None
-    gemini_chat_model: str = "gemini-2.5-flash"
+    gemini_chat_model: str = "gemini-3.1-flash-lite"
     gemini_embed_model: str = "gemini-embedding-001"
     openai_api_key: str | None = None
     openai_chat_model: str = "gpt-4o-mini"

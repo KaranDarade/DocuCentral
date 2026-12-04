@@ -10,6 +10,7 @@ from typing import BinaryIO, cast
 from uuid import UUID
 
 from fastapi import UploadFile
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import AuditService
@@ -22,6 +23,7 @@ from app.documents.models import Document, DocumentPage, DocumentStatus, Documen
 from app.documents.repository import DocumentRepository
 from app.processing.models import ProcessingJob, UploadIntentStatus
 from app.processing.repository import JobRepository
+from app.reviews.models import ReviewTask
 from app.storage.backend import LocalStorageBackend, StorageBackend, get_storage_backend
 
 
@@ -308,6 +310,20 @@ class DocumentService:
         if doc is None:
             raise NotFoundError("Document not found.")
         await DocumentRepository.soft_delete_document(db, doc)
+        # Close active pending/in-progress review tasks so archived docs drop from open queues
+        await db.execute(
+            update(ReviewTask)
+            .where(
+                ReviewTask.organization_id == organization_id,
+                ReviewTask.document_id == doc.id,
+                ReviewTask.status.in_(["pending", "in_progress"]),
+            )
+            .values(
+                status="cancelled",
+                completed_by_user_id=actor.id,
+                completed_at=datetime.now(UTC),
+            )
+        )
         await AuditService.record(
             db,
             organization_id=organization_id,

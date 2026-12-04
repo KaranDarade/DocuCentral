@@ -55,6 +55,11 @@ class UnsupportedMediaTypeError(AppError):
     code = "unsupported_media_type"
 
 
+class UnprocessableEntityError(AppError):
+    status_code = 422
+    code = "validation_error"
+
+
 class RateLimitError(AppError):
     status_code = 429
     code = "rate_limit_exceeded"

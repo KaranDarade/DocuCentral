@@ -90,6 +90,25 @@ def _extract_json_block(raw: str) -> dict[str, Any]:
     return {}
 
 
+def _clean_snippet_excerpt(text: str, max_len: int = 200) -> str:
+    """Trim source snippet at a sentence or whitespace boundary without slicing numbers/words."""
+    normalized = " ".join(text.strip().split())
+    if len(normalized) <= max_len:
+        return normalized
+    window = normalized[:max_len]
+    # Prefer a complete sentence ending after at least 50% of the budget
+    sentence_ends = [m.end() for m in re.finditer(r"[.!?](?=\s|$)", window)]
+    min_sentence_cut = max_len // 2
+    valid_sentences = [pos for pos in sentence_ends if pos >= min_sentence_cut]
+    if valid_sentences:
+        return window[: valid_sentences[-1]].strip()
+    # Otherwise cut cleanly at the last whitespace so monetary values/words are never bisected
+    last_space = window.rfind(" ")
+    if last_space > 0:
+        return window[:last_space].rstrip(" ,;:") + "..."
+    return window
+
+
 class DeterministicAIProvider:
     """Zero-network deterministic provider used by default in tests and offline dev."""
 
@@ -241,14 +260,15 @@ class DeterministicAIProvider:
         usage_out: dict[str, int] | None = None,
     ) -> AsyncIterator[str]:
         _ = system_prompt
-        # Synthesize grounded summary referencing citation tags when present in user prompt
+        # Synthesize grounded summary referencing citation tags when present in user prompt.
+        # Note: DeterministicAIProvider is non-generative offline fallback and does not interpret
+        # free-form question intent beyond returning a clean excerpt from top retrieved chunk.
         cites = re.findall(r"\[C(\d+)\]\s*([^\n]+)", user_prompt)
         if cites:
             first_idx, first_snippet = cites[0]
-            answer = (
-                f"Based on the indexed document sources [{first_idx}], "
-                f"{first_snippet[:180].strip()}."
-            )
+            clean_excerpt = _clean_snippet_excerpt(first_snippet, max_len=200)
+            suffix = "" if clean_excerpt.endswith((".", "!", "?", "...")) else "."
+            answer = f"Based on the indexed document sources [{first_idx}], {clean_excerpt}{suffix}"
         else:
             answer = "No matching indexed passages were found for this question in the workspace."
         if usage_out is not None:

@@ -10,10 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.audit.service import AuditService
 from app.auth.models import User
 from app.core.config import Settings, get_settings
-from app.core.exceptions import ConflictError, NotFoundError
+from app.core.exceptions import ConflictError, NotFoundError, UnprocessableEntityError
 from app.documents.models import Document, DocumentPage, DocumentStatus
 from app.extraction.models import DocumentType, ExtractedField, ValidationResult
-from app.extraction.validation_engine import evaluate_validation_rules, normalize_field_value
+from app.extraction.validation_engine import (
+    evaluate_validation_rules,
+    normalize_field_value,
+    validate_field_updates_against_schema,
+)
 from app.reviews.models import ReviewDecision, ReviewTask
 from app.workflows.service import WorkflowService
 
@@ -33,7 +37,10 @@ class ReviewService:
         stmt = (
             select(ReviewTask, Document.title, Document.document_type_slug)
             .join(Document, Document.id == ReviewTask.document_id)
-            .where(ReviewTask.organization_id == organization_id)
+            .where(
+                ReviewTask.organization_id == organization_id,
+                Document.deleted_at.is_(None),
+            )
         )
         if status_filter:
             stmt = stmt.where(ReviewTask.status == status_filter)
@@ -69,11 +76,12 @@ class ReviewService:
                 select(Document).where(
                     Document.id == task.document_id,
                     Document.organization_id == organization_id,
+                    Document.deleted_at.is_(None),
                 )
             )
         ).scalar_one_or_none()
         if doc is None:
-            raise NotFoundError("Associated document not found.")
+            raise NotFoundError("Associated document not found or has been archived.")
 
         pages = list(
             (
@@ -149,8 +157,19 @@ class ReviewService:
         ).scalar_one_or_none()
         if task is None:
             raise NotFoundError("Review task not found.")
-        if task.status in {"approved", "rejected"}:
+        if task.status in {"approved", "rejected", "cancelled"}:
             raise ConflictError("Review task is already completed.")
+
+        doc = (
+            await db.execute(
+                select(Document).where(
+                    Document.id == task.document_id,
+                    Document.organization_id == organization_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if doc is None or doc.deleted_at is not None:
+            raise ConflictError("Cannot claim review task for an archived document.")
 
         task.assigned_to_user_id = actor.id
         task.status = "in_progress"
@@ -186,7 +205,7 @@ class ReviewService:
         ).scalar_one_or_none()
         if task is None:
             raise NotFoundError("Review task not found.")
-        if task.status in {"approved", "rejected"}:
+        if task.status in {"approved", "rejected", "cancelled"}:
             raise ConflictError("Review task is already finalized.")
 
         doc = (
@@ -195,7 +214,9 @@ class ReviewService:
                     Document.id == task.document_id, Document.organization_id == organization_id
                 )
             )
-        ).scalar_one()
+        ).scalar_one_or_none()
+        if doc is None or doc.deleted_at is not None:
+            raise ConflictError("Cannot submit review decision for an archived document.")
 
         fields = list(
             (
@@ -211,42 +232,8 @@ class ReviewService:
             .all()
         )
         by_key = {f.field_key: f for f in fields}
-        now = datetime.now(UTC)
-        diffs: dict[str, Any] = {}
 
-        for key, new_val in field_updates.items():
-            f = by_key.get(key)
-            if f is None:
-                f = ExtractedField(
-                    organization_id=organization_id,
-                    document_id=doc.id,
-                    version_number=task.version_number,
-                    field_key=key,
-                    field_label=key.replace("_", " ").title(),
-                    field_type="string",
-                    raw_value=None,
-                    raw_confidence=0.0,
-                )
-                db.add(f)
-                fields.append(f)
-                by_key[key] = f
-
-            old_val = f.raw_value
-            if old_val != new_val:
-                diffs[key] = {"before": old_val, "after": new_val}
-                f.raw_value = new_val
-                f.normalized_value = normalize_field_value(new_val, f.field_type)
-            f.is_verified = True
-            f.verified_by_user_id = actor.id
-            f.verified_at = now
-
-        if decision in {"approve", "correct"}:
-            for f in fields:
-                f.is_verified = True
-                f.verified_by_user_id = actor.id
-                f.verified_at = now
-
-        # Re-run deterministic validation rules after edits
+        dt: DocumentType | None = None
         if doc.document_type_slug:
             dt = (
                 await db.execute(
@@ -256,32 +243,119 @@ class ReviewService:
                     )
                 )
             ).scalar_one_or_none()
-            if dt is not None:
-                await db.execute(
-                    delete(ValidationResult).where(
-                        ValidationResult.document_id == doc.id,
-                        ValidationResult.organization_id == organization_id,
-                        ValidationResult.version_number == task.version_number,
+
+        field_specs: dict[str, dict[str, Any]] = {}
+        if dt is not None:
+            for spec in dt.field_schema:
+                if isinstance(spec, dict) and spec.get("key"):
+                    field_specs[str(spec["key"])] = dict(spec)
+        for f in fields:
+            if f.field_key not in field_specs:
+                field_specs[f.field_key] = {
+                    "key": f.field_key,
+                    "label": f.field_label,
+                    "type": f.field_type,
+                    "required": False,
+                }
+
+        proposed_values: dict[str, str | None] = {f.field_key: f.raw_value for f in fields}
+        for key, new_val in field_updates.items():
+            proposed_values[key] = new_val
+            if key not in field_specs:
+                field_specs[key] = {
+                    "key": key,
+                    "label": key.replace("_", " ").title(),
+                    "type": "string",
+                    "required": False,
+                }
+
+        edited_keys = set(field_updates.keys())
+        schema_errors = validate_field_updates_against_schema(
+            proposed_values=proposed_values,
+            edited_keys=edited_keys,
+            field_specs=field_specs,
+            enforce_required=decision in {"approve", "correct"},
+        )
+        if schema_errors:
+            raise UnprocessableEntityError("; ".join(schema_errors))
+
+        outcomes = (
+            evaluate_validation_rules(
+                field_values=proposed_values,
+                rules=dt.validation_rules,
+            )
+            if dt is not None
+            else []
+        )
+        if decision in {"approve", "correct"}:
+            blocking_failures = [
+                o for o in outcomes if not o.passed and o.severity.lower() == "error"
+            ]
+            if blocking_failures:
+                details = "; ".join(f"{o.rule_label}: {o.message}" for o in blocking_failures)
+                raise UnprocessableEntityError(
+                    f"Cannot approve document with failing validation rules: {details}"
+                )
+
+        now = datetime.now(UTC)
+        diffs: dict[str, Any] = {}
+
+        for key, new_val in field_updates.items():
+            spec = field_specs.get(key, {})
+            field_row = by_key.get(key)
+            if field_row is None:
+                field_row = ExtractedField(
+                    organization_id=organization_id,
+                    document_id=doc.id,
+                    version_number=task.version_number,
+                    field_key=key,
+                    field_label=str(spec.get("label") or key.replace("_", " ").title()),
+                    field_type=str(spec.get("type") or "string"),
+                    raw_value=None,
+                    raw_confidence=0.0,
+                )
+                db.add(field_row)
+                fields.append(field_row)
+                by_key[key] = field_row
+
+            old_val = field_row.raw_value
+            if old_val != new_val:
+                diffs[key] = {"before": old_val, "after": new_val}
+                field_row.raw_value = new_val
+                field_row.normalized_value = normalize_field_value(new_val, field_row.field_type)
+            field_row.is_verified = True
+            field_row.verified_by_user_id = actor.id
+            field_row.verified_at = now
+
+        if decision in {"approve", "correct"}:
+            for f in fields:
+                f.is_verified = True
+                f.verified_by_user_id = actor.id
+                f.verified_at = now
+
+        # Persist freshly recalculated validation outcomes after schema & rule validation
+        if dt is not None:
+            await db.execute(
+                delete(ValidationResult).where(
+                    ValidationResult.document_id == doc.id,
+                    ValidationResult.organization_id == organization_id,
+                    ValidationResult.version_number == task.version_number,
+                )
+            )
+            for o in outcomes:
+                db.add(
+                    ValidationResult(
+                        organization_id=organization_id,
+                        document_id=doc.id,
+                        version_number=task.version_number,
+                        rule_key=o.rule_key,
+                        rule_label=o.rule_label,
+                        severity=o.severity,
+                        passed=o.passed,
+                        message=o.message,
+                        field_keys=o.field_keys,
                     )
                 )
-                outcomes = evaluate_validation_rules(
-                    field_values={f.field_key: f.raw_value for f in fields},
-                    rules=dt.validation_rules,
-                )
-                for o in outcomes:
-                    db.add(
-                        ValidationResult(
-                            organization_id=organization_id,
-                            document_id=doc.id,
-                            version_number=task.version_number,
-                            rule_key=o.rule_key,
-                            rule_label=o.rule_label,
-                            severity=o.severity,
-                            passed=o.passed,
-                            message=o.message,
-                            field_keys=o.field_keys,
-                        )
-                    )
 
         if decision == "reject":
             task.status = "rejected"

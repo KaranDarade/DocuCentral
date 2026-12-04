@@ -8,15 +8,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import AuditService
 from app.core.dependencies import OrgContext, get_db, require_permission
-from app.core.exceptions import ConflictError, NotFoundError
+from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
 from app.documents.models import Document
-from app.extraction.defaults import ensure_default_document_types
+from app.extraction.defaults import DEFAULT_DOCUMENT_TYPES, ensure_default_document_types
 from app.extraction.models import AIRun, DocumentType, ExtractedField, ValidationResult
 from app.extraction.schemas import (
     AIRunResponse,
     DocumentExtractionResponse,
     DocumentTypeCreateRequest,
     DocumentTypeResponse,
+    DocumentTypeUpdateRequest,
     ExtractedFieldResponse,
     ValidationResultResponse,
 )
@@ -86,6 +87,53 @@ async def create_document_type(
         resource_type="document_type",
         resource_id=str(dt.id),
         metadata={"slug": dt.slug},
+    )
+    await db.commit()
+    return DocumentTypeResponse.model_validate(dt)
+
+
+_BUILTIN_DOC_TYPE_SLUGS = frozenset(str(item["slug"]) for item in DEFAULT_DOCUMENT_TYPES)
+
+
+@router.patch("/document-types/{type_id}", response_model=DocumentTypeResponse)
+async def update_document_type(
+    type_id: UUID,
+    payload: DocumentTypeUpdateRequest,
+    ctx: OrgContext = Depends(require_permission(Permission.ORG_UPDATE)),
+    db: AsyncSession = Depends(get_db),
+) -> DocumentTypeResponse:
+    dt = (
+        await db.execute(
+            select(DocumentType).where(
+                DocumentType.id == type_id,
+                DocumentType.organization_id == ctx.organization.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if dt is None:
+        raise NotFoundError("Document type not found.")
+    if dt.slug in _BUILTIN_DOC_TYPE_SLUGS:
+        raise ForbiddenError(f"Built-in document type '{dt.slug}' cannot be modified.")
+
+    if payload.name is not None:
+        dt.name = payload.name.strip()
+    if payload.description is not None:
+        dt.description = payload.description.strip()
+    if payload.field_schema is not None:
+        dt.field_schema = payload.field_schema
+    if payload.validation_rules is not None:
+        dt.validation_rules = payload.validation_rules
+    if payload.is_active is not None:
+        dt.is_active = payload.is_active
+
+    await AuditService.record(
+        db,
+        organization_id=ctx.organization.id,
+        actor_user_id=ctx.user.id,
+        action="document_type.updated",
+        resource_type="document_type",
+        resource_id=str(dt.id),
+        metadata={"slug": dt.slug, "is_active": dt.is_active},
     )
     await db.commit()
     return DocumentTypeResponse.model_validate(dt)

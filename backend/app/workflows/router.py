@@ -38,6 +38,17 @@ class WorkflowRuleCreateRequest(BaseModel):
 class WorkflowRuleUpdateRequest(BaseModel):
     is_active: bool | None = None
     name: str | None = Field(default=None, min_length=2, max_length=200)
+    trigger_event: (
+        Literal[
+            "document.uploaded",
+            "document.extracted",
+            "validation.failed",
+            "review.completed",
+        ]
+        | None
+    ) = None
+    condition_json: dict[str, object] | None = None
+    actions_json: list[dict[str, object]] | None = Field(default=None, min_length=1)
 
 
 class WorkflowRuleResponse(BaseModel):
@@ -131,6 +142,7 @@ async def update_workflow_rule(
     payload: WorkflowRuleUpdateRequest,
     ctx: OrgContext = Depends(require_permission(Permission.ORG_UPDATE)),
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> WorkflowRuleResponse:
     rule = (
         await db.execute(
@@ -141,10 +153,31 @@ async def update_workflow_rule(
     ).scalar_one_or_none()
     if rule is None:
         raise NotFoundError("Workflow rule not found.")
+    if payload.actions_json is not None:
+        for action in payload.actions_json:
+            if action.get("type") == "webhook":
+                validate_webhook_url(
+                    str(action.get("url", "")),
+                    allow_private_ips=settings.webhook_allow_private_ips,
+                )
+        rule.actions_json = payload.actions_json
     if payload.is_active is not None:
         rule.is_active = payload.is_active
     if payload.name is not None:
         rule.name = payload.name.strip()
+    if payload.trigger_event is not None:
+        rule.trigger_event = payload.trigger_event
+    if payload.condition_json is not None:
+        rule.condition_json = payload.condition_json
+    await AuditService.record(
+        db,
+        organization_id=ctx.organization.id,
+        actor_user_id=ctx.user.id,
+        action="workflow.rule_updated",
+        resource_type="workflow_rule",
+        resource_id=str(rule.id),
+        metadata={"trigger_event": rule.trigger_event, "is_active": rule.is_active},
+    )
     await db.commit()
     return WorkflowRuleResponse.model_validate(rule)
 
