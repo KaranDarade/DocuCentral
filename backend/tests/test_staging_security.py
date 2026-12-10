@@ -258,9 +258,13 @@ def test_staging_compose_port_isolation_and_rendered_env(
         assert raw_env["TRUST_PROXY_HEADERS"] == "true"
         kwargs = {k.lower(): v for k, v in raw_env.items() if v != ""}
         kwargs["cors_origins"] = json.loads(kwargs["cors_origins"])
+        if "trusted_proxy_cidrs" in kwargs and isinstance(kwargs["trusted_proxy_cidrs"], str):
+            kwargs["trusted_proxy_cidrs"] = json.loads(kwargs["trusted_proxy_cidrs"])
         validated = Settings(**kwargs)
         assert validated.session_cookie_secure is True
         assert validated.trust_proxy_headers is True
+        if svc_name == "backend":
+            assert validated.trusted_proxy_cidrs == ["172.30.0.2/32"]
 
 
 async def test_production_settings_issue_secure_httponly_samesite_cookies() -> None:

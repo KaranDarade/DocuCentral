@@ -111,9 +111,9 @@ export default function ReviewWorkspacePage() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0">
+        <div className="min-w-0 max-w-full">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-semibold text-[#111827]">
+            <h1 className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-xl font-semibold text-[#111827]">
               Review: {ws.document.title}
             </h1>
             <Badge
@@ -128,7 +128,11 @@ export default function ReviewWorkspacePage() {
               {ws.task.status}
             </Badge>
           </div>
-          <p className="text-xs text-slate-500">{ws.task.reason}</p>
+          <p className="text-xs text-slate-500">
+            {finalized
+              ? `Review finalized (${ws.task.status}). Current extraction values and validation checks are verified below.`
+              : ws.task.reason}
+          </p>
         </div>
 
         {canReview && !finalized && ws.task.status === "pending" && (

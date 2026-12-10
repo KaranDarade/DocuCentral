@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
+import { DocuCentralBrand } from "@/components/brand/docucentral-logo";
 import { Badge } from "@/components/ui/badge";
 
 function AcceptInviteContent() {
@@ -66,7 +67,15 @@ function AcceptInviteContent() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-slate-50 p-4">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-slate-50 p-4">
+      <div className="mb-6">
+        <DocuCentralBrand
+          size={36}
+          subtitle="Enterprise Document Intelligence"
+          titleClassName="text-base"
+          subtitleClassName="text-xs"
+        />
+      </div>
       <Card className="w-full max-w-md">
         <CardHeader>
           <CardTitle>Organization Invitation</CardTitle>

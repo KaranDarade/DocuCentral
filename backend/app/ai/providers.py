@@ -95,17 +95,30 @@ def _clean_snippet_excerpt(text: str, max_len: int = 200) -> str:
     normalized = " ".join(text.strip().split())
     if len(normalized) <= max_len:
         return normalized
+    if max_len <= 0:
+        return ""
     window = normalized[:max_len]
-    # Prefer a complete sentence ending after at least 50% of the budget
-    sentence_ends = [m.end() for m in re.finditer(r"[.!?](?=\s|$)", window)]
+    # Prefer a complete sentence ending followed by whitespace in the full string
+    # (never mistake a decimal split like "$100." | "50" at the slice boundary for a sentence end).
+    sentence_ends = [
+        m.end()
+        for m in re.finditer(r"[.!?]", window)
+        if m.end() < len(normalized) and normalized[m.end()].isspace()
+    ]
     min_sentence_cut = max_len // 2
     valid_sentences = [pos for pos in sentence_ends if pos >= min_sentence_cut]
     if valid_sentences:
         return window[: valid_sentences[-1]].strip()
-    # Otherwise cut cleanly at the last whitespace so monetary values/words are never bisected
+    # If the character right after the cut is whitespace, window ends on a complete token.
+    if normalized[max_len].isspace():
+        cleaned = window.rstrip(" ,;:")
+        return f"{cleaned}..." if cleaned else "..."
+    # Otherwise cut back to the last whitespace so monetary values/words are never bisected.
     last_space = window.rfind(" ")
     if last_space > 0:
         return window[:last_space].rstrip(" ,;:") + "..."
+    if max_len > 3:
+        return window[: max_len - 3] + "..."
     return window
 
 

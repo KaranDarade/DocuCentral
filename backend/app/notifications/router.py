@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.schemas import MessageResponse
 from app.core.dependencies import OrgContext, get_db, require_permission
+from app.core.exceptions import NotFoundError
 from app.notifications.models import Notification, NotificationPreference
 from app.organizations.permissions import Permission
 
@@ -94,15 +95,21 @@ async def mark_notification_read(
     db: AsyncSession = Depends(get_db),
 ) -> MessageResponse:
     now = datetime.now(UTC)
-    await db.execute(
-        update(Notification)
-        .where(
-            Notification.id == notification_id,
-            Notification.organization_id == ctx.organization.id,
-            or_(Notification.user_id.is_(None), Notification.user_id == ctx.user.id),
+    updated_id = (
+        await db.execute(
+            update(Notification)
+            .where(
+                Notification.id == notification_id,
+                Notification.organization_id == ctx.organization.id,
+                or_(Notification.user_id.is_(None), Notification.user_id == ctx.user.id),
+            )
+            .values(is_read=True, read_at=now)
+            .returning(Notification.id)
         )
-        .values(is_read=True, read_at=now)
-    )
+    ).scalar_one_or_none()
+    if updated_id is None:
+        await db.rollback()
+        raise NotFoundError("Notification not found.")
     await db.commit()
     return MessageResponse(message="Notification marked as read.")
 

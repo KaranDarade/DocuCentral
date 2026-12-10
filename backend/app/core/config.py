@@ -70,8 +70,11 @@ class Settings(BaseSettings):
     session_cookie_name: str = "docucentral_session"
     session_cookie_secure: bool = False  # True in HTTPS production
 
-    # Trust proxy headers (X-Forwarded-For / X-Real-IP) only behind Next.js/reverse proxy
+    # Trust proxy headers (X-Real-IP / X-Forwarded-For) only when peer is in trusted_proxy_cidrs.
+    # Default allows loopback only; deployed Docker/reverse-proxy setups must explicitly pin
+    # their proxy CIDR/IP (e.g. ["172.30.0.2/32"]) so non-proxy containers cannot spoof headers.
     trust_proxy_headers: bool = False
+    trusted_proxy_cidrs: list[str] = Field(default_factory=lambda: ["127.0.0.0/8", "::1/128"])
 
     # D5: Password reset & Email
     email_provider: str = "console"

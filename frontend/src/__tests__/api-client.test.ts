@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { POST as apiProxyPost } from "@/app/api/[...path]/route";
 import { ApiError, apiFetch, apiFetchBlob } from "@/lib/api-client";
 import { proxyToBackend, resolveBackendInternalUrl } from "@/lib/backend-proxy";
 import { useOrgStore } from "@/lib/stores/org-store";
@@ -125,6 +126,42 @@ describe("apiFetch", () => {
       delete process.env.BACKEND_INTERNAL_URL;
     } else {
       process.env.BACKEND_INTERNAL_URL = prevEnv;
+    }
+  });
+
+  it("Next.js /api/[...path] proxy strips client-spoofed X-Forwarded-For, X-Real-IP, and Forwarded headers", async () => {
+    const upstreamMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ error: { code: "invalid_credentials" } }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", upstreamMock);
+
+    for (let i = 0; i < 3; i += 1) {
+      const req = new Request("http://localhost:3000/api/v1/auth/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "XMLHttpRequest",
+          "X-Forwarded-For": `203.0.113.${10 + i}`,
+          "X-Real-IP": `198.51.100.${10 + i}`,
+          Forwarded: `for=203.0.113.${10 + i}`,
+        },
+        body: JSON.stringify({ email: "user@example.com", password: "wrong" }),
+      });
+      const res = await apiProxyPost(req);
+      expect(res.status).toBe(401);
+    }
+
+    expect(upstreamMock).toHaveBeenCalledTimes(3);
+    for (const call of upstreamMock.mock.calls) {
+      const [, init] = call as [string, RequestInit];
+      const forwardedHeaders = init.headers as Headers;
+      expect(forwardedHeaders.get("x-forwarded-for")).toBeNull();
+      expect(forwardedHeaders.get("x-real-ip")).toBeNull();
+      expect(forwardedHeaders.get("forwarded")).toBeNull();
+      expect(forwardedHeaders.get("x-requested-with")).toBe("XMLHttpRequest");
     }
   });
 });

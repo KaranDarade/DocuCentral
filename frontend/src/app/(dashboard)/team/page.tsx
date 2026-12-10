@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
@@ -31,8 +31,13 @@ export default function TeamPage() {
   const [role, setRole] = useState<OrgRole>("reviewer");
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<OrgRole>("reviewer");
+  const [pendingConflict, setPendingConflict] = useState<{
+    email: string;
+    role: OrgRole;
+  } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const inviteActionSeqRef = useRef(0);
 
   const orgQuery = useQuery({
     queryKey: ["org", "current", activeOrgId],
@@ -59,21 +64,61 @@ export default function TeamPage() {
 
   async function handleSendInvite(e: React.FormEvent) {
     e.preventDefault();
+    const seq = ++inviteActionSeqRef.current;
     setErrorMsg(null);
     setSuccessMsg(null);
+    setPendingConflict(null);
     try {
       await apiFetch<InviteResponse>("/api/v1/organizations/current/invites", {
         method: "POST",
         body: JSON.stringify({ email: inviteEmail, role: inviteRole }),
       });
+      if (seq !== inviteActionSeqRef.current) return;
       setInviteEmail("");
       setSuccessMsg("Invitation created and dispatched.");
       await queryClient.invalidateQueries({
         queryKey: ["org", "invites", activeOrgId],
       });
     } catch (err) {
+      if (seq !== inviteActionSeqRef.current) return;
+      if (err instanceof ApiError && err.code === "invite_already_pending") {
+        setPendingConflict({ email: inviteEmail.trim(), role: inviteRole });
+      }
       setErrorMsg(
         err instanceof ApiError ? err.message : "Failed to send invitation.",
+      );
+    }
+  }
+
+  async function handleRevokeAndResend(
+    targetEmail: string,
+    targetRole: OrgRole,
+  ) {
+    const seq = ++inviteActionSeqRef.current;
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      await apiFetch<InviteResponse>("/api/v1/organizations/current/invites", {
+        method: "POST",
+        body: JSON.stringify({
+          email: targetEmail,
+          role: targetRole,
+          replace_existing: true,
+        }),
+      });
+      if (seq !== inviteActionSeqRef.current) return;
+      setPendingConflict(null);
+      setInviteEmail("");
+      setSuccessMsg(`Replaced pending invitation and dispatched to ${targetEmail}.`);
+      await queryClient.invalidateQueries({
+        queryKey: ["org", "invites", activeOrgId],
+      });
+    } catch (err) {
+      if (seq !== inviteActionSeqRef.current) return;
+      setErrorMsg(
+        err instanceof ApiError
+          ? err.message
+          : "Failed to replace pending invitation.",
       );
     }
   }
@@ -165,7 +210,28 @@ export default function TeamPage() {
         </p>
       </div>
 
-      {errorMsg && <Alert variant="error">{errorMsg}</Alert>}
+      {errorMsg && (
+        <Alert variant="error">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{errorMsg}</span>
+            {pendingConflict && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  handleRevokeAndResend(
+                    pendingConflict.email,
+                    pendingConflict.role,
+                  )
+                }
+              >
+                Revoke &amp; Resend
+              </Button>
+            )}
+          </div>
+        </Alert>
+      )}
       {successMsg && <Alert variant="success">{successMsg}</Alert>}
 
       {isAdmin && (
@@ -264,43 +330,71 @@ export default function TeamPage() {
           <CardContent>
             <div className="divide-y divide-slate-100">
               {invitesQuery.data!.map((inv) => {
-                const statusLabel = inv.accepted_at
-                  ? "Accepted"
-                  : inv.revoked_at
-                    ? "Revoked"
-                    : "Pending";
+                const derivedStatus =
+                  inv.status ??
+                  (inv.accepted_at
+                    ? "accepted"
+                    : inv.revoked_at
+                      ? "revoked"
+                      : new Date(inv.expires_at).getTime() <= Date.now()
+                        ? "expired"
+                        : "pending");
+                const statusLabel =
+                  derivedStatus === "accepted"
+                    ? "Accepted"
+                    : derivedStatus === "revoked"
+                      ? "Revoked"
+                      : derivedStatus === "expired"
+                        ? "Expired"
+                        : "Pending";
                 return (
                   <div
                     key={inv.id}
                     className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm"
                   >
-                    <div>
-                      <p className="font-medium text-[#111827]">{inv.email}</p>
+                    <div className="min-w-0">
+                      <p className="truncate font-medium text-[#111827]">
+                        {inv.email}
+                      </p>
                       <p className="text-xs text-slate-500">
-                        Role: {inv.role} · Expires{" "}
+                        Role: {inv.role} ·{" "}
+                        {derivedStatus === "expired" ? "Expired " : "Expires "}
                         {new Date(inv.expires_at).toLocaleDateString()}
                       </p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Badge
                         variant={
-                          inv.accepted_at
+                          derivedStatus === "accepted"
                             ? "success"
-                            : inv.revoked_at
+                            : derivedStatus === "revoked"
                               ? "warning"
-                              : "secondary"
+                              : derivedStatus === "expired"
+                                ? "outline"
+                                : "secondary"
                         }
                       >
                         {statusLabel}
                       </Badge>
-                      {!inv.accepted_at && !inv.revoked_at && (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => handleRevokeInvite(inv.id)}
-                        >
-                          Revoke
-                        </Button>
+                      {derivedStatus === "pending" && (
+                        <>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() =>
+                              handleRevokeAndResend(inv.email, inv.role)
+                            }
+                          >
+                            Revoke &amp; Resend
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handleRevokeInvite(inv.id)}
+                          >
+                            Revoke
+                          </Button>
+                        </>
                       )}
                     </div>
                   </div>

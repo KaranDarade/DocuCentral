@@ -37,6 +37,7 @@ services:
       MIGRATOR_DATABASE_URL: postgresql+asyncpg://docucentral_migrator:${MIGRATOR_DB_PASSWORD:?Set MIGRATOR_DB_PASSWORD for staging}@db:5432/${POSTGRES_DB:-docucentral}
       SESSION_COOKIE_SECURE: "true"
       TRUST_PROXY_HEADERS: "true"
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-["172.30.0.2/32"]}
       WEBHOOK_ALLOW_PRIVATE_IPS: "false"
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS to exact https:// staging origin JSON list}
       FRONTEND_URL: ${FRONTEND_URL:?Set FRONTEND_URL to exact https:// staging origin}
@@ -44,6 +45,9 @@ services:
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:?Set EMAIL_PROVIDER (smtp or console) for staging}
       AI_PROVIDER: ${AI_PROVIDER:?Set AI_PROVIDER (gemini, openai, ollama, or deterministic) for staging}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:?Set EMBEDDING_PROVIDER (gemini, openai, ollama, or deterministic) for staging}
+    networks:
+      - default
+      - edge_proxy
     deploy:
       resources:
         limits:
@@ -63,6 +67,7 @@ services:
       WORKER_DATABASE_URL: postgresql+asyncpg://docucentral_worker:${WORKER_DB_PASSWORD:?Set WORKER_DB_PASSWORD for staging}@db:5432/${POSTGRES_DB:-docucentral}
       SESSION_COOKIE_SECURE: "true"
       TRUST_PROXY_HEADERS: "true"
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-["172.30.0.2/32"]}
       WEBHOOK_ALLOW_PRIVATE_IPS: "false"
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS to exact https:// staging origin JSON list}
       FRONTEND_URL: ${FRONTEND_URL:?Set FRONTEND_URL to exact https:// staging origin}
@@ -87,6 +92,9 @@ services:
       - "3000"
     environment:
       BACKEND_INTERNAL_URL: http://backend:8000
+    networks:
+      - default
+      - edge_proxy
     deploy:
       resources:
         limits:
@@ -110,6 +118,9 @@ services:
       - "443:443"
     environment:
       STAGING_DOMAIN: ${STAGING_DOMAIN:?Set STAGING_DOMAIN to public staging hostname}
+    networks:
+      edge_proxy:
+        ipv4_address: 172.30.0.2
     volumes:
       - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -127,3 +138,10 @@ services:
 volumes:
   caddy_data:
   caddy_config:
+
+networks:
+  edge_proxy:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/28

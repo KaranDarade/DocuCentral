@@ -116,6 +116,8 @@ describe("DashboardLayout", () => {
       "/reviews",
     );
     expect(screen.getByRole("link", { name: /audit log/i })).toBeInTheDocument();
+    expect(screen.getAllByTestId("docucentral-logo-mark").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("DocuCentral")).toBeInTheDocument();
   });
 
   it("resets stale activeOrgId when user is removed from the selected organization", async () => {

@@ -7,6 +7,8 @@ import DocumentsPage from "@/app/(dashboard)/documents/page";
 import DocumentDetailPage from "@/app/(dashboard)/documents/[id]/page";
 import ReviewsPage from "@/app/(dashboard)/reviews/page";
 import ChatPage from "@/app/(dashboard)/chat/page";
+import ReviewWorkspacePage from "@/app/(dashboard)/reviews/[id]/page";
+import TeamPage from "@/app/(dashboard)/team/page";
 import WorkflowsPage from "@/app/(dashboard)/workflows/page";
 import SettingsPage from "@/app/(dashboard)/settings/page";
 import { DocumentFilePreview } from "@/components/documents/document-file-preview";
@@ -663,5 +665,296 @@ describe("QA Stabilization & A11y Regressions", () => {
     const { container: revContainer } = renderWithQuery(<ReviewsPage />);
     await screen.findByText("Open Workspace");
     expect(revContainer.querySelectorAll("a button")).toHaveLength(0);
+  });
+
+  it("PR1: TeamPage shows Expired status and handles 409 conflict with explicit Revoke & Resend", async () => {
+    useOrgStore.getState().setActiveOrgId("org-1");
+    let replaceSent = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/api/v1/organizations/current/members")) {
+          return Promise.resolve(
+            new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        if (
+          url.includes("/api/v1/organizations/current/invites") &&
+          init?.method === "POST"
+        ) {
+          const body = JSON.parse(String(init.body)) as {
+            email: string;
+            role: string;
+            replace_existing?: boolean;
+          };
+          if (!body.replace_existing) {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  error: {
+                    code: "invite_already_pending",
+                    message: "An active pending invitation already exists for active@acme.com.",
+                  },
+                }),
+                { status: 409, headers: { "Content-Type": "application/json" } },
+              ),
+            );
+          }
+          replaceSent = true;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: "inv-new",
+                organization_id: "org-1",
+                email: body.email,
+                role: body.role,
+                expires_at: "2027-01-01T00:00:00Z",
+                accepted_at: null,
+                revoked_at: null,
+                created_at: "2026-12-09T00:00:00Z",
+                status: "pending",
+              }),
+              { status: 201, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("/api/v1/organizations/current/invites")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify([
+                {
+                  id: "inv-exp",
+                  organization_id: "org-1",
+                  email: "expired@acme.com",
+                  role: "reviewer",
+                  expires_at: "2020-01-01T00:00:00Z",
+                  accepted_at: null,
+                  revoked_at: null,
+                  created_at: "2019-12-25T00:00:00Z",
+                  status: "expired",
+                },
+                {
+                  id: "inv-pend",
+                  organization_id: "org-1",
+                  email: "active@acme.com",
+                  role: "reviewer",
+                  expires_at: "2027-01-01T00:00:00Z",
+                  accepted_at: null,
+                  revoked_at: null,
+                  created_at: "2026-12-09T00:00:00Z",
+                  status: "pending",
+                },
+              ]),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              id: "org-1",
+              name: "Org",
+              slug: "org",
+              role: "admin",
+              created_at: "2026-12-01T00:00:00Z",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }),
+    );
+
+    renderWithQuery(<TeamPage />);
+    expect(await screen.findByText("Expired")).toBeInTheDocument();
+    expect(screen.getByText("Pending")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Invitee Email"), {
+      target: { value: "active@acme.com" },
+    });
+    fireEvent.submit(screen.getByLabelText("Invitee Email").closest("form")!);
+
+    expect(
+      await screen.findByText(/active pending invitation already exists/i),
+    ).toBeInTheDocument();
+    const resendBtns = await screen.findAllByRole("button", {
+      name: /revoke & resend/i,
+    });
+    fireEvent.click(resendBtns[0]);
+    await waitFor(() => expect(replaceSent).toBe(true));
+  });
+
+  it("PR1: ReviewWorkspacePage suppresses stale failure reason on approved tasks", async () => {
+    useOrgStore.getState().setActiveOrgId("org-1");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/api/v1/organizations/current")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: "org-1",
+                name: "Org",
+                slug: "org",
+                role: "admin",
+                created_at: "2026-12-01T00:00:00Z",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url.endsWith("/download?inline=true")) {
+          return Promise.resolve(
+            new Response(new Blob(["ok"], { type: "text/plain" }), {
+              status: 200,
+              headers: { "Content-Type": "text/plain" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              task: {
+                id: "rev-1",
+                organization_id: "org-1",
+                document_id: "doc-1",
+                version_number: 1,
+                status: "approved",
+                priority: 10,
+                assigned_to_user_id: "u1",
+                reason: "Missing required field: Vendor Name",
+                completed_by_user_id: "u1",
+                completed_at: "2026-12-09T00:00:00Z",
+                created_at: "2026-12-09T00:00:00Z",
+                updated_at: "2026-12-09T00:00:00Z",
+              },
+              document: {
+                id: "doc-1",
+                organization_id: "org-1",
+                title: "Verified Invoice",
+                original_filename: "inv.txt",
+                mime_type: "text/plain",
+                size_bytes: 10,
+                content_sha256: "abc",
+                status: "approved",
+                current_version: 1,
+                document_type_slug: "invoice",
+                uploaded_by_user_id: "u1",
+                tags: [],
+                metadata_json: {},
+                last_error: null,
+                created_at: "2026-12-09T00:00:00Z",
+                updated_at: "2026-12-09T00:00:00Z",
+              },
+              pages: [],
+              fields: [],
+              validations: [],
+              decisions: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }),
+    );
+
+    renderWithQuery(<ReviewWorkspacePage />);
+    expect(
+      await screen.findByText(/Review finalized \(approved\)/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Missing required field: Vendor Name"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("PR1: DashboardLayout distinguishes duplicate org names via slug and uses info styling on 401", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: { code: "authentication_failed", message: "Auth required" },
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+    const { unmount } = renderWithQuery(
+      <DashboardLayout>
+        <div>Body</div>
+      </DashboardLayout>,
+    );
+    const infoMsg = await screen.findByText(
+      "Session ended. Redirecting to sign in...",
+    );
+    expect(infoMsg.closest('[role="alert"], [role="status"]')?.className).toContain(
+      "bg-slate-50",
+    );
+    unmount();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/api/v1/auth/me")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                user: {
+                  id: "u1",
+                  email: "a@b.com",
+                  full_name: "Admin",
+                  is_active: true,
+                  created_at: "2026-12-01T00:00:00Z",
+                },
+                active_organization_id: "org-1",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("/api/v1/notifications")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ items: [], unread_count: 0 }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify([
+              {
+                id: "org-1",
+                name: "Same Name Corp",
+                slug: "same-name-a111",
+                role: "admin",
+                created_at: "2026-12-01T00:00:00Z",
+              },
+              {
+                id: "org-2",
+                name: "Same Name Corp",
+                slug: "same-name-b222",
+                role: "admin",
+                created_at: "2026-12-02T00:00:00Z",
+              },
+            ]),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }),
+    );
+
+    renderWithQuery(
+      <DashboardLayout>
+        <div>Body</div>
+      </DashboardLayout>,
+    );
+    const switcher = await screen.findByLabelText("Active Organization");
+    await waitFor(() => {
+      expect(switcher.textContent).toContain("Same Name Corp (admin · same-name-a111)");
+      expect(switcher.textContent).toContain("Same Name Corp (admin · same-name-b222)");
+    });
   });
 });

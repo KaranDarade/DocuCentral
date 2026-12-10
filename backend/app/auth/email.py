@@ -1,6 +1,7 @@
 """Email provider abstraction for password resets and organization invitations."""
 
 import asyncio
+import html
 import smtplib
 from dataclasses import dataclass
 from email.message import EmailMessage as MIMEEMessage
@@ -88,7 +89,44 @@ class SMTPEmailProvider:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
-    def _send_sync(self, *, to_email: str, subject: str, body: str) -> None:
+    def _render_html(self, *, heading: str, intro: str, cta_label: str, cta_url: str) -> str:
+        esc_heading = html.escape(heading)
+        esc_intro = html.escape(intro)
+        esc_cta = html.escape(cta_label)
+        esc_url = html.escape(cta_url, quote=True)
+        return (
+            '<!DOCTYPE html><html><body style="margin:0;padding:24px;background:#f8fafc;'
+            'font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#111827;">'
+            '<div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;'
+            'border-radius:12px;padding:28px;">'
+            '<div style="display:flex;align-items:center;gap:10px;margin-bottom:20px;">'
+            '<svg width="32" height="32" viewBox="0 0 40 40" fill="none" '
+            'xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
+            '<rect x="6" y="4" width="22" height="28" rx="4" fill="#06b6d4" fill-opacity="0.22"/>'
+            '<path d="M12 10C12 8.34 13.34 7 15 7H27.17L34 13.83V33C34 34.66 32.66 36 31 36H15'
+            'C13.34 36 12 34.66 12 33V10Z" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.25"/>'
+            '<rect x="16.5" y="17" width="12" height="2.4" rx="1.2" fill="#0f766e"/>'
+            '<rect x="16.5" y="22" width="9" height="2.4" rx="1.2" fill="#0f766e"/>'
+            "</svg>"
+            '<span style="font-size:18px;font-weight:600;color:#111827;">DocuCentral</span>'
+            "</div>"
+            f'<h2 style="margin:0 0 8px;font-size:18px;">{esc_heading}</h2>'
+            '<p style="margin:0 0 20px;font-size:14px;line-height:1.5;color:#475569;">'
+            f"{esc_intro}</p>"
+            f'<a href="{esc_url}" style="display:inline-block;padding:10px 18px;'
+            "background:#0f766e;color:#ffffff;text-decoration:none;border-radius:6px;"
+            f'font-size:14px;font-weight:600;">{esc_cta}</a>'
+            "</div></body></html>"
+        )
+
+    def _send_sync(
+        self,
+        *,
+        to_email: str,
+        subject: str,
+        body: str,
+        html_body: str | None = None,
+    ) -> None:
         if not self.settings.smtp_host:
             raise RuntimeError("SMTP host is not configured.")
         msg = MIMEEMessage()
@@ -96,6 +134,8 @@ class SMTPEmailProvider:
         msg["To"] = to_email
         msg["Subject"] = subject
         msg.set_content(body)
+        if html_body:
+            msg.add_alternative(html_body, subtype="html")
 
         with smtplib.SMTP(self.settings.smtp_host, self.settings.smtp_port, timeout=15) as smtp:
             if self.settings.smtp_use_tls:
@@ -110,11 +150,18 @@ class SMTPEmailProvider:
             f"Reset link: {reset_url}\n\n"
             "If you did not request this, you can safely ignore this message."
         )
+        html_body = self._render_html(
+            heading="Reset your DocuCentral password",
+            intro="A password reset was requested for your DocuCentral account.",
+            cta_label="Reset Password",
+            cta_url=reset_url,
+        )
         await asyncio.to_thread(
             self._send_sync,
             to_email=to_email,
             subject="Reset your DocuCentral password",
             body=body,
+            html_body=html_body,
         )
         logger.info("password_reset_dispatched", recipient=to_email, provider="smtp")
 
@@ -130,11 +177,18 @@ class SMTPEmailProvider:
             f"You have been invited to join {organization_name} as '{role}' on DocuCentral.\n\n"
             f"Accept invitation: {invite_url}\n"
         )
+        html_body = self._render_html(
+            heading=f"Invitation to join {organization_name}",
+            intro=f"You have been invited to join {organization_name} as '{role}' on DocuCentral.",
+            cta_label="Accept Invitation",
+            cta_url=invite_url,
+        )
         await asyncio.to_thread(
             self._send_sync,
             to_email=to_email,
             subject=f"Invitation to join {organization_name} on DocuCentral",
             body=body,
+            html_body=html_body,
         )
         logger.info(
             "organization_invite_dispatched",

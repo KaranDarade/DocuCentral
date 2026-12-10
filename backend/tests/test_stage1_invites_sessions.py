@@ -3,12 +3,14 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.auth.email import get_dev_outbox
-from app.core.rate_limit import SlidingWindowRateLimiter
+from app.core.config import Settings
+from app.core.rate_limit import SlidingWindowRateLimiter, extract_client_ip
 from app.processing.reaper import (
     reconcile_expired_upload_intents,
     run_reaper_cycle,
@@ -24,6 +26,146 @@ def test_rate_limiter_bounded_bucket_eviction() -> None:
     limiter.check("k3")
     limiter.check("k4")
     assert limiter.bucket_count() <= 3
+
+
+def _make_mock_request(
+    *,
+    client_host: str | None,
+    headers: dict[str, str] | None = None,
+) -> object:
+    from starlette.requests import Request
+
+    raw_headers = [
+        (k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in (headers or {}).items()
+    ]
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/v1/auth/login",
+        "headers": raw_headers,
+        "client": (client_host, 12345) if client_host is not None else None,
+    }
+    return Request(scope)
+
+
+def test_extract_client_ip_prefers_caddy_real_ip_and_rejects_spoofed_xff() -> None:
+    caddy_settings = Settings(
+        secret_key="test-secret-key-at-least-thirty-two-chars-long",
+        database_url="postgresql+asyncpg://u:p@127.0.0.1:5432/db",
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs=["172.30.0.2/32"],
+    )
+    # 1. Single-Caddy path: X-Real-IP overwrites remote host; spoofed leftmost XFF must be ignored
+    req_caddy = _make_mock_request(
+        client_host="172.30.0.2",
+        headers={
+            "X-Forwarded-For": "203.0.113.1, 198.51.100.77",
+            "X-Real-IP": "198.51.100.77",
+        },
+    )
+    assert extract_client_ip(req_caddy, caddy_settings) == "198.51.100.77"  # type: ignore[arg-type]
+
+    # 2. Without X-Real-IP, walk X-Forwarded-For right-to-left skipping trusted proxy hops
+    req_xff_only = _make_mock_request(
+        client_host="172.30.0.2",
+        headers={"X-Forwarded-For": "203.0.113.1, 198.51.100.77, 172.30.0.2"},
+    )
+    assert extract_client_ip(req_xff_only, caddy_settings) == "198.51.100.77"  # type: ignore[arg-type]
+
+    # 3. Non-proxy app container on the same Docker subnet cannot spoof headers
+    req_sibling_app = _make_mock_request(
+        client_host="172.30.0.3",
+        headers={"X-Real-IP": "1.1.1.1", "X-Forwarded-For": "2.2.2.2"},
+    )
+    assert extract_client_ip(req_sibling_app, caddy_settings) == "172.30.0.3"  # type: ignore[arg-type]
+
+    # 4. Default trusted_proxy_cidrs trusts loopback only (RFC1918/ULA/link-local untrusted)
+    default_trusted_settings = Settings(
+        secret_key="test-secret-key-at-least-thirty-two-chars-long",
+        database_url="postgresql+asyncpg://u:p@127.0.0.1:5432/db",
+        trust_proxy_headers=True,
+    )
+    for non_proxy_peer in ("172.18.0.5", "10.0.0.5", "192.168.1.10", "fd00::1", "fe80::1"):
+        req_app = _make_mock_request(
+            client_host=non_proxy_peer,
+            headers={"X-Real-IP": "198.51.100.9", "X-Forwarded-For": "198.51.100.9"},
+        )
+        assert extract_client_ip(req_app, default_trusted_settings) == non_proxy_peer  # type: ignore[arg-type]
+
+    # 5. Direct untrusted public peer cannot spoof X-Real-IP or X-Forwarded-For
+    req_untrusted_peer = _make_mock_request(
+        client_host="198.51.100.55",
+        headers={"X-Real-IP": "1.1.1.1", "X-Forwarded-For": "2.2.2.2"},
+    )
+    assert extract_client_ip(req_untrusted_peer, caddy_settings) == "198.51.100.55"  # type: ignore[arg-type]
+
+    # 6. Garbage forwarded headers fall back to peer IP
+    req_garbage = _make_mock_request(
+        client_host="172.30.0.2",
+        headers={"X-Real-IP": "not-an-ip", "X-Forwarded-For": "bad-hop"},
+    )
+    assert extract_client_ip(req_garbage, caddy_settings) == "172.30.0.2"  # type: ignore[arg-type]
+
+    # 7. Proxy headers disabled: ignore all forwarded headers and handle missing client safely
+    untrusted_settings = Settings(
+        secret_key="test-secret-key-at-least-thirty-two-chars-long",
+        database_url="postgresql+asyncpg://u:p@127.0.0.1:5432/db",
+        trust_proxy_headers=False,
+    )
+    assert extract_client_ip(req_caddy, untrusted_settings) == "172.30.0.2"  # type: ignore[arg-type]
+    req_no_client = _make_mock_request(client_host=None, headers={"X-Real-IP": "1.2.3.4"})
+    assert extract_client_ip(req_no_client, caddy_settings) == "unknown"  # type: ignore[arg-type]
+
+
+async def test_auth_rate_limit_cannot_be_bypassed_by_rotating_spoofed_xff(
+    client: AsyncClient,
+) -> None:
+    from httpx import ASGITransport
+
+    from app.auth.router import auth_rate_limiter
+    from app.core.config import get_settings
+
+    transport = client._transport
+    assert isinstance(transport, ASGITransport)
+    fastapi_app = transport.app
+    prev_override = fastapi_app.dependency_overrides.get(get_settings)  # type: ignore[attr-defined]
+    base = prev_override() if prev_override is not None else get_settings()
+    hardened = base.model_copy(
+        update={
+            "trust_proxy_headers": True,
+            "auth_rate_limit_max_requests": 2,
+            "auth_rate_limit_window_seconds": 60,
+        }
+    )
+    fastapi_app.dependency_overrides[get_settings] = lambda: hardened  # type: ignore[attr-defined]
+    auth_rate_limiter.reset()
+    try:
+        for idx in range(2):
+            resp = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "missing@example.com", "password": "WrongPassword123!"},
+                headers={
+                    "X-Forwarded-For": f"203.0.113.{10 + idx}",
+                    "X-Real-IP": "198.51.100.77",
+                },
+            )
+            assert resp.status_code == 401
+
+        blocked = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "missing@example.com", "password": "WrongPassword123!"},
+            headers={
+                "X-Forwarded-For": "203.0.113.99",
+                "X-Real-IP": "198.51.100.77",
+            },
+        )
+        assert blocked.status_code == 429
+    finally:
+        if prev_override is not None:
+            fastapi_app.dependency_overrides[get_settings] = prev_override  # type: ignore[attr-defined]
+        else:
+            fastapi_app.dependency_overrides.pop(get_settings, None)  # type: ignore[attr-defined]
+        auth_rate_limiter.reset()
 
 
 async def test_profile_change_password_and_session_management(client: AsyncClient) -> None:
@@ -255,3 +397,69 @@ async def test_reaper_dead_job_syncs_tombstone_and_reconciles_upload_intents(
 
     processed = await worker.run_once(include_maintenance=False)
     assert processed == 2
+
+
+def test_smtp_email_provider_renders_glass_document_html_branding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import smtplib
+
+    from app.auth.email import SMTPEmailProvider
+    from app.core.config import Settings
+
+    sent_messages = []
+
+    class _FakeSMTP:
+        def __init__(self, host: str, port: int, timeout: float = 15.0) -> None:
+            self.host = host
+            self.port = port
+
+        def __enter__(self) -> "_FakeSMTP":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def ehlo(self) -> None:
+            return None
+
+        def starttls(self, context: object = None) -> None:
+            return None
+
+        def send_message(self, msg: object) -> None:
+            sent_messages.append(msg)
+
+    monkeypatch.setattr(smtplib, "SMTP", _FakeSMTP)
+    provider = SMTPEmailProvider(
+        Settings(
+            secret_key="test-secret-key-at-least-thirty-two-chars-long",
+            smtp_host="smtp.example.com",
+            smtp_port=587,
+            smtp_from_email="no-reply@docucentral.local",
+            smtp_use_tls=True,
+        )
+    )
+    html_body = provider._render_html(
+        heading="Invitation to join <script>alert(1)</script>",
+        intro="You have been invited to DocuCentral.",
+        cta_label="Accept Invitation",
+        cta_url="https://app.example.com/accept?token=abc",
+    )
+    provider._send_sync(
+        to_email="user@example.com",
+        subject="You're invited to DocuCentral",
+        body="Hello\nhttps://app.example.com/accept?token=abc",
+        html_body=html_body,
+    )
+
+    assert len(sent_messages) == 1
+    msg = sent_messages[0]
+    html_part = msg.get_body(preferencelist=("html",))
+    plain_part = msg.get_body(preferencelist=("plain",))
+    assert plain_part is not None
+    assert html_part is not None
+    html_content = html_part.get_content()
+    assert "<svg" in html_content
+    assert "DocuCentral" in html_content
+    assert "<script>" not in html_content
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_content

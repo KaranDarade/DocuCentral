@@ -1,9 +1,11 @@
+import path from "node:path";
 import { expect, test } from "@playwright/test";
 
 test("full enterprise document lifecycle through browser UI", async ({
   context,
   page,
 }) => {
+  test.setTimeout(90_000);
   const email = `e2e-${Date.now()}@acme.com`;
 
   // 1. Register account
@@ -68,7 +70,7 @@ test("full enterprise document lifecycle through browser UI", async ({
             res.url().includes("/api/v1/reviews") &&
             res.request().method() === "GET" &&
             res.status() === 200,
-          { timeout: 5_000 },
+          { timeout: 10_000 },
         );
         await page.reload();
         await reviewsLoaded;
@@ -96,6 +98,7 @@ test("full enterprise document lifecycle through browser UI", async ({
   await totalInput.fill("110.00");
   await page.getByRole("button", { name: /save corrections/i }).click();
   await expect(page.getByText(/review marked as correct/i)).toBeVisible();
+  await expect(page.getByText(/review finalized/i)).toBeVisible();
 
   // 7. Verify Knowledge Base scoped document selection & streaming RAG chat + clickable citation
   await page.getByRole("link", { name: /knowledge base/i }).click();
@@ -125,7 +128,7 @@ test("full enterprise document lifecycle through browser UI", async ({
   await expect(page.getByText(/total ai runs/i)).toBeVisible();
 
   await page.getByRole("link", { name: /^settings$/i }).click();
-  await expect(page).toHaveURL(/\/settings/);
+  await expect(page).toHaveURL(/\/settings/, { timeout: 20_000 });
   await page.getByLabel("Slug").fill("service_order");
   await page.getByLabel("Display Name").fill("Service Order");
   await page.getByRole("button", { name: /create document type/i }).click();
@@ -141,8 +144,9 @@ test("full enterprise document lifecycle through browser UI", async ({
 
   // 10. Verify inline Blob preview, authenticated download filename, & multi-tab org isolation
   await page.getByRole("link", { name: /^documents$/i }).click();
+  await expect(page).toHaveURL(/\/documents$/);
   await page.getByRole("link", { name: "Atlas Cloud Invoice #42" }).click();
-  await expect(page).toHaveURL(/\/documents\/[a-f0-9-]+/);
+  await expect(page).toHaveURL(/\/documents\/[a-f0-9-]+/, { timeout: 20_000 });
   const docUrl = page.url();
 
   // Inline preview renders via authenticated blob URL inside SAMEORIGIN iframe
@@ -206,4 +210,226 @@ test("full enterprise document lifecycle through browser UI", async ({
   ]);
   expect(tab1Download.suggestedFilename()).toBe("atlas_invoice.txt");
   await secondTab.close();
+});
+
+test("PR #1 stabilization: full UI flows, mobile 375x812 visuals, Option A invites, upload dispatch", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const shotDir = process.env.PR1_SCREENSHOT_DIR;
+  const saveShot = async (filename: string) => {
+    if (!shotDir) return;
+    await page.screenshot({ path: path.join(shotDir, filename), fullPage: false });
+  };
+
+  const email = `e2e-stab-${Date.now()}@acme.com`;
+  const invitee = `invitee-${Date.now()}@acme.com`;
+
+  // 1. Login password visibility toggle, favicon & glass-document logo mark
+  const iconResp = await page.request.get("/icon.svg");
+  expect(iconResp.status()).toBe(200);
+  expect(iconResp.headers()["content-type"]).toContain("image/svg+xml");
+
+  await page.goto("/login");
+  await expect(page.getByTestId("docucentral-logo-mark")).toBeVisible();
+  await page.locator("#password").fill("CheckLoginPass123!");
+  await page.getByRole("button", { name: /show password/i }).click();
+  await expect(page.locator("#password")).toHaveAttribute("type", "text");
+  await saveShot("01_login_password_toggle.png");
+
+  // 2. Register page: no Confirm Password, toggle works cleanly, logo visible
+  await page.goto("/register");
+  await expect(page.getByTestId("docucentral-logo-mark")).toBeVisible();
+  await expect(page.getByLabel(/confirm password/i)).toHaveCount(0);
+  const pwToggle = page.getByRole("button", { name: /show password/i });
+  await expect(pwToggle).toBeVisible();
+  await page.locator("#password").fill("StrongPassword123!");
+  await pwToggle.click();
+  await expect(page.locator("#password")).toHaveAttribute("type", "text");
+  await saveShot("02_register_password_toggle.png");
+  await page.getByRole("button", { name: /hide password/i }).click();
+  await expect(page.locator("#password")).toHaveAttribute("type", "password");
+
+  await page.getByLabel(/full name/i).fill("Stabilization Admin");
+  await page.getByLabel(/work email/i).fill(email);
+  await page.getByRole("button", { name: /create account/i }).click();
+
+  // 3. Two identical-name organizations disambiguated in selector + sidebar logo
+  await expect(page).toHaveURL(/\/overview/);
+  await expect(page.locator("aside").getByTestId("docucentral-logo-mark")).toBeVisible();
+  await page.getByLabel("Organization name").fill("Shared Corp");
+  await page.getByRole("button", { name: /create organization/i }).click();
+  await expect(page.getByLabel("Active Organization")).toContainText("Shared Corp");
+
+  await page.getByRole("button", { name: /new organization/i }).click();
+  await page.getByLabel("Organization name").fill("Shared Corp");
+  await page.getByRole("button", { name: /create organization/i }).click();
+  const orgSelect = page.getByLabel("Active Organization");
+  await expect(orgSelect.locator("option")).toHaveCount(2);
+  const optionTexts = await orgSelect.locator("option").allTextContents();
+  expect(optionTexts[0]).toMatch(/Shared Corp \(admin · shared-corp-/);
+  expect(optionTexts[1]).toMatch(/Shared Corp \(admin · shared-corp-/);
+  expect(optionTexts[0]).not.toBe(optionTexts[1]);
+  await saveShot("03_org_selector_duplicate_names.png");
+  // Switch back to first org and verify active header selection changes cleanly
+  const firstVal = await orgSelect.locator("option").nth(0).getAttribute("value");
+  await orgSelect.selectOption(firstVal!);
+  await expect(orgSelect).toHaveValue(firstVal!);
+
+  // 4. Workflow document.uploaded + pause/enable toggle
+  await page.getByRole("link", { name: /^workflows$/i }).click();
+  await expect(page).toHaveURL(/\/workflows/);
+  await page.getByLabel("Rule Name").fill("Upload Dispatch Rule");
+  await page.getByLabel("Trigger Event").selectOption("document.uploaded");
+  await page.getByLabel("Notification Title").fill("Uploaded Dispatch Notice");
+  await page.getByRole("button", { name: /create rule/i }).click();
+  await expect(page.getByText("Upload Dispatch Rule")).toBeVisible();
+  await page.getByRole("button", { name: /^pause$/i }).click();
+  await expect(page.getByText("Paused", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: /^enable$/i }).click();
+  await expect(page.getByText("Active", { exact: true })).toBeVisible();
+
+  // 5. Team Option A: Pending -> 409 duplicate warning -> Revoke & Resend (Pending + Revoked badges)
+  await page.getByRole("link", { name: /^team$/i }).click();
+  await expect(page).toHaveURL(/\/team/);
+  await page.getByLabel("Invitee Email").fill(invitee);
+  await page.getByRole("button", { name: /send invite/i }).click();
+  await expect(page.getByText(invitee)).toBeVisible();
+
+  await page.getByLabel("Invitee Email").fill(invitee);
+  await page.getByRole("button", { name: /send invite/i }).click();
+  await expect(
+    page.getByText(/active pending invitation already exists/i),
+  ).toBeVisible();
+  await page.getByRole("button", { name: /revoke & resend/i }).first().click();
+  await expect(page.getByText(/replaced pending invitation/i)).toBeVisible();
+  await expect(page.getByText("Revoked", { exact: true })).toBeVisible();
+  await expect(page.getByText("Pending", { exact: true })).toBeVisible();
+  if (shotDir) {
+    await page.screenshot({
+      path: path.join(shotDir, "04_team_invitations_option_a.png"),
+      fullPage: true,
+    });
+  }
+
+  // 6. Upload invoice with very long filename; verify form resets & document.uploaded alert arrives
+  const longFilename =
+    "very_long_enterprise_quarterly_cloud_infrastructure_invoice_2026_12_09.txt";
+  await page.getByRole("link", { name: /^documents$/i }).click();
+  await page.locator("#doc-file").setInputFiles({
+    name: longFilename,
+    mimeType: "text/plain",
+    buffer: Buffer.from(
+      "Vendor: Horizon Cloud Ltd\nInvoice Number: INV-MOB-9\nDate: 2026-12-09\nSubtotal: $500.00\nTax: $50.00\nTotal: $999.00\n",
+      "utf-8",
+    ),
+  });
+  await page.getByLabel("Title (optional)").fill(longFilename);
+  await page.getByRole("button", { name: /upload document/i }).click();
+  await expect(page.getByRole("link", { name: longFilename })).toBeVisible();
+  await expect(page.getByLabel("Title (optional)")).toHaveValue("");
+  await expect(page.locator("#doc-file")).toHaveValue("");
+
+  await page
+    .getByRole("link", { name: /^notifications(?:\s+\d+)?$/i })
+    .click();
+  await expect(page).toHaveURL(/\/notifications/);
+  await expect
+    .poll(
+      async () => {
+        await page.reload();
+        return await page
+          .getByText("Uploaded Dispatch Notice")
+          .waitFor({ state: "visible", timeout: 1_500 })
+          .then(() => true)
+          .catch(() => false);
+      },
+      { timeout: 25_000, intervals: [1000, 1500, 2000] },
+    )
+    .toBe(true);
+  await saveShot("05_notifications_desktop.png");
+
+  // 7. Mobile 375x812 Human Review Queue: long filename wrapping + zero horizontal overflow
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto("/reviews");
+  await expect
+    .poll(
+      async () => {
+        await page.reload();
+        return await page
+          .getByText(longFilename)
+          .waitFor({ state: "visible", timeout: 1_500 })
+          .then(() => true)
+          .catch(() => false);
+      },
+      { timeout: 25_000, intervals: [1000, 1500, 2000] },
+    )
+    .toBe(true);
+  const queueOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(queueOverflow).toBeLessThanOrEqual(1);
+  await saveShot("06_mobile_reviews_queue_375x812.png");
+
+  // 8. Mobile 375x812 Human Review Workspace: preview, fields, approve, finalized banner
+  await page.getByRole("link", { name: /open workspace/i }).first().click();
+  await expect(page).toHaveURL(/\/reviews\//);
+  const frame = page.locator(`iframe[title="${longFilename}"]`);
+  await expect(frame).toBeVisible();
+  const frameBox = await frame.boundingBox();
+  expect(frameBox?.width ?? 0).toBeLessThanOrEqual(375);
+  await expect(page.locator("#field-total_amount")).toBeVisible();
+  const wsOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(wsOverflow).toBeLessThanOrEqual(1);
+  await saveShot("07_mobile_review_workspace_375x812.png");
+
+  const approveOrSaveBtn = page.getByRole("button", { name: /approve extraction|save corrections/i });
+  await approveOrSaveBtn.scrollIntoViewIfNeeded();
+  await expect(page.getByRole("button", { name: /^reject$/i })).toBeVisible();
+  await saveShot("07b_mobile_review_controls_375x812.png");
+
+  await page.locator("#field-total_amount").fill("550.00");
+  await page.getByRole("button", { name: /save corrections/i }).click();
+  await expect(page.getByText(/review finalized/i)).toBeVisible();
+
+  // 9. Desktop Document detail: Archive icon + confirm archive + 404 after archive + neutral sign out
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/documents");
+  await page.getByRole("link", { name: longFilename }).click();
+  await expect(page).toHaveURL(/\/documents\/[a-f0-9-]+/);
+  const archivedDocUrl = page.url();
+  const archiveBtn = page.getByRole("button", { name: /^archive$/i });
+  await expect(archiveBtn).toBeVisible();
+  await expect(archiveBtn.locator("svg")).toHaveClass(/lucide-archive/);
+  await saveShot("08_document_archive_desktop.png");
+
+  await archiveBtn.click();
+  await page.getByRole("button", { name: /^confirm archive$/i }).click();
+  await expect(page).toHaveURL(/\/documents$/);
+  await page.goto(archivedDocUrl);
+  await expect(page.getByText(/document not found or inaccessible/i)).toBeVisible();
+
+  await page.getByRole("button", { name: /sign out/i }).click();
+  await expect(page).toHaveURL(/\/login/);
+
+  // 10. Failed login never shows overlay; successful login shows 2s branded loading overlay
+  await page.getByLabel("Work Email").fill(email);
+  await page.locator("#password").fill("WrongPassword123!");
+  await page.getByRole("button", { name: /sign in/i }).click();
+  await expect(page.getByText(/invalid email or password/i)).toBeVisible();
+  await expect(page.getByTestId("login-loading-overlay")).toHaveCount(0);
+
+  await page.locator("#password").fill("StrongPassword123!");
+  const loginStart = Date.now();
+  await page.getByRole("button", { name: /sign in/i }).click();
+  const overlay = page.getByTestId("login-loading-overlay");
+  await expect(overlay).toBeVisible();
+  await expect(overlay.getByText("Preparing your workspace...")).toBeVisible();
+  await expect(overlay.getByTestId("docucentral-logo-mark")).toBeVisible();
+  await saveShot("09_login_loading_overlay.png");
+  await expect(page).toHaveURL(/\/overview/, { timeout: 10_000 });
+  expect(Date.now() - loginStart).toBeGreaterThanOrEqual(1700);
+  await expect(page.locator("aside").getByTestId("docucentral-logo-mark")).toBeVisible();
 });

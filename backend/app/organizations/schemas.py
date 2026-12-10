@@ -1,9 +1,10 @@
 """Pydantic schemas for organization, member, and invitation endpoints."""
 
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, computed_field
 
 from app.organizations.permissions import OrgRole
 
@@ -20,6 +21,7 @@ class UpdateOrgRequest(BaseModel):
 class InviteMemberRequest(BaseModel):
     email: EmailStr
     role: OrgRole = OrgRole.REVIEWER
+    replace_existing: bool = False
 
 
 class AcceptInviteRequest(BaseModel):
@@ -60,6 +62,22 @@ class InviteResponse(BaseModel):
     accepted_at: datetime | None
     revoked_at: datetime | None
     created_at: datetime
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def status(self) -> Literal["pending", "accepted", "revoked", "expired"]:
+        if self.accepted_at is not None:
+            return "accepted"
+        if self.revoked_at is not None:
+            return "revoked"
+        exp = (
+            self.expires_at
+            if self.expires_at.tzinfo is not None
+            else self.expires_at.replace(tzinfo=UTC)
+        )
+        if exp <= datetime.now(UTC):
+            return "expired"
+        return "pending"
 
 
 class InvitePreviewResponse(BaseModel):

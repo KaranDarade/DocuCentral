@@ -82,36 +82,39 @@ export default function ReviewsPage() {
               {queueQuery.data!.map((t) => (
                 <div
                   key={t.id}
-                  className="flex flex-wrap items-center justify-between gap-3 py-3"
+                  className="flex flex-col gap-2.5 py-3 sm:flex-row sm:items-center sm:justify-between"
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <p className="truncate text-sm font-medium text-[#111827]">
-                        {t.document_title ?? t.document_id}
-                      </p>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p className="break-words text-sm font-medium text-[#111827]">
+                      {t.document_title ?? t.document_id}
+                    </p>
+                    <p className="break-words text-xs text-slate-500">
+                      {t.reason}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
                       {t.document_type_slug && (
                         <Badge variant="outline">{t.document_type_slug}</Badge>
                       )}
+                      <Badge
+                        variant={
+                          t.status === "approved"
+                            ? "success"
+                            : t.status === "pending"
+                              ? "warning"
+                              : "secondary"
+                        }
+                      >
+                        {t.status}
+                      </Badge>
                     </div>
-                    <p className="truncate text-xs text-slate-500">
-                      {t.reason}
-                    </p>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <Badge
-                      variant={
-                        t.status === "approved"
-                          ? "success"
-                          : t.status === "pending"
-                            ? "warning"
-                            : "secondary"
-                      }
-                    >
-                      {t.status}
-                    </Badge>
+                  <div className="flex items-center sm:shrink-0">
                     <Link
                       href={`/reviews/${t.id}`}
-                      className={buttonVariants({ size: "sm" })}
+                      className={buttonVariants({
+                        size: "sm",
+                        className: "w-full sm:w-auto",
+                      })}
                     >
                       Open Workspace
                     </Link>

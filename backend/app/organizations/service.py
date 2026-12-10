@@ -224,8 +224,9 @@ class OrganizationService:
         email: str,
         role: OrgRole,
         settings: Settings,
+        replace_existing: bool = False,
     ) -> OrganizationInvite:
-        normalized_email = email.lower()
+        normalized_email = email.strip().lower()
         existing_user = await AuthRepository.get_user_by_email(db, normalized_email)
         if existing_user is not None:
             existing_member = await OrganizationRepository.get_member_by_user(
@@ -234,11 +235,33 @@ class OrganizationService:
             if existing_member is not None:
                 raise ConflictError("User is already a member of this organization.")
 
+        await OrganizationRepository.acquire_invite_lock(
+            db, organization_id=org.id, email=normalized_email
+        )
         active_invite = await OrganizationRepository.get_active_invite_for_email(
             db, organization_id=org.id, email=normalized_email
         )
-        if active_invite is not None and active_invite.expires_at > datetime.now(UTC):
-            active_invite.revoked_at = datetime.now(UTC)
+        now = datetime.now(UTC)
+        if active_invite is not None:
+            if not replace_existing:
+                raise ConflictError(
+                    (
+                        f"An active pending invitation already exists for {normalized_email} "
+                        f"(expires {active_invite.expires_at.date().isoformat()}). "
+                        "Revoke & resend or wait for expiry."
+                    ),
+                    code="invite_already_pending",
+                )
+            active_invite.revoked_at = now
+            await AuditService.record(
+                db,
+                organization_id=org.id,
+                actor_user_id=actor.id,
+                action="organization.invite_revoked",
+                resource_type="organization_invite",
+                resource_id=str(active_invite.id),
+                metadata={"email": active_invite.email, "reason": "replaced"},
+            )
 
         raw_token = generate_token(32)
         expires_at = datetime.now(UTC) + timedelta(hours=settings.org_invite_ttl_hours)

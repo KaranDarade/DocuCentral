@@ -73,5 +73,18 @@ describe("SettingsPage", () => {
     );
     expect(await screen.findByText(/revocation failed/i)).toBeInTheDocument();
     expect(replaceMock).not.toHaveBeenCalled();
+
+    const currentPw = screen.getByLabelText("Current Password") as HTMLInputElement;
+    const newPw = screen.getByLabelText("New Password") as HTMLInputElement;
+    await user.type(currentPw, "OldSecret123!");
+    await user.type(newPw, "NewSecret123!");
+    const toggles = screen.getAllByRole("button", { name: /show password/i });
+    expect(toggles).toHaveLength(2);
+    await user.click(toggles[0]);
+    await user.click(toggles[1]);
+    expect(currentPw.type).toBe("text");
+    expect(currentPw.value).toBe("OldSecret123!");
+    expect(newPw.type).toBe("text");
+    expect(newPw.value).toBe("NewSecret123!");
   });
 });

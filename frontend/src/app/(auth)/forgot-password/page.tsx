@@ -20,7 +20,11 @@ import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 
 const forgotSchema = z.object({
-  email: z.string().email("Enter a valid email address."),
+  email: z
+    .string()
+    .trim()
+    .min(1, "Email is required.")
+    .email("Enter a valid email address."),
 });
 
 type ForgotValues = z.infer<typeof forgotSchema>;

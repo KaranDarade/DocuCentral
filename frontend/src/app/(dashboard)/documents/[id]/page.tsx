@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Download, RefreshCw, Trash2 } from "lucide-react";
+import { Archive, Download, RefreshCw } from "lucide-react";
 import { apiFetch, apiFetchBlob, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
 import type {
@@ -168,9 +168,11 @@ export default function DocumentDetailPage() {
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
+        <div className="min-w-0 max-w-full">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-xl font-semibold text-[#111827]">{doc.title}</h1>
+            <h1 className="min-w-0 max-w-full break-words [overflow-wrap:anywhere] text-xl font-semibold text-[#111827]">
+              {doc.title}
+            </h1>
             <Badge
               variant={
                 doc.status === "approved" || doc.status === "validated"
@@ -183,14 +185,14 @@ export default function DocumentDetailPage() {
               {doc.status}
             </Badge>
           </div>
-          <p className="text-xs text-slate-500">
+          <p className="break-words [overflow-wrap:anywhere] text-xs text-slate-500">
             {doc.original_filename} · {doc.mime_type} ·{" "}
             {(doc.size_bytes / 1024).toFixed(1)} KB
             {doc.document_type_slug ? ` · Type: ${doc.document_type_slug}` : ""}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2.5 sm:shrink-0">
           <Button
             variant="outline"
             size="sm"
@@ -212,7 +214,7 @@ export default function DocumentDetailPage() {
                 onClick={() => setArchiveConfirmOpen(true)}
                 disabled={archiving}
               >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <Archive className="h-3.5 w-3.5" aria-hidden="true" />
                 Archive
               </Button>
             </>

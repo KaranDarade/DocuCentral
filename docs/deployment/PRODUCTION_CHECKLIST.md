@@ -14,7 +14,7 @@
 1. Generate a high-entropy `SECRET_KEY` (>= 32 characters; also used for HMAC webhook signing).
 2. Set `APP_ENV=production`, `SESSION_COOKIE_SECURE=true`, exact HTTPS origins in `CORS_ORIGINS` / `FRONTEND_URL`, and `BACKEND_INTERNAL_URL` for the runtime Next.js App Router proxy.
 3. Keep `RAG_EMBEDDING_DIM=768` matching the `vector(768)` column in `document_chunks`. Ensure your chosen `AI_PROVIDER` (`gemini`, `openai`, or `ollama`), `STORAGE_BACKEND` (`s3` or `local`), and `EMAIL_PROVIDER` (`smtp` or `console`) credentials are set — startup fails fast when required provider keys are missing.
-4. Set `TRUST_PROXY_HEADERS=true` only when FastAPI sits behind Next.js / reverse proxy that overwrites `X-Forwarded-For` / `X-Real-IP`.
+4. Set `TRUST_PROXY_HEADERS=true` only when FastAPI sits behind Caddy on a trusted proxy network, and pin `TRUSTED_PROXY_CIDRS` to the reverse proxy's exact IP/CIDR (e.g. `["172.30.0.2/32"]` in `docker-compose.staging.yml` where Caddy sets `X-Real-IP {remote_host}`; default is loopback-only `["127.0.0.0/8", "::1/128"]` so non-proxy application containers cannot spoof forwarding headers).
 5. Keep `WEBHOOK_ALLOW_PRIVATE_IPS=false` (enforces DNS + IPv4/IPv6 SSRF protection blocking loopback, RFC1918, and link-local ranges).
 6. Run database migrations strictly with `MIGRATOR_DATABASE_URL` pointing to `docucentral_migrator`:
    ```bash

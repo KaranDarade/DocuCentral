@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import DocumentsPage from "@/app/(dashboard)/documents/page";
 import { apiFetch } from "@/lib/api-client";
@@ -95,5 +96,173 @@ describe("Documents & FormData API client", () => {
     await waitFor(() => {
       expect(screen.getByText("needs_review")).toBeInTheDocument();
     });
+  });
+
+  it("resets file input, filename state, and optional title after a successful document upload", async () => {
+    useOrgStore.getState().setActiveOrgId("org-1");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/api/v1/organizations/current")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: "org-1",
+                name: "Org One",
+                slug: "org-one",
+                role: "admin",
+                created_at: "2026-12-01T00:00:00Z",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("/api/v1/documents") && init?.method === "POST") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: "doc-uploaded",
+                organization_id: "org-1",
+                title: "Q4 Hosting Invoice",
+                original_filename: "inv.txt",
+                mime_type: "text/plain",
+                size_bytes: 12,
+                content_sha256: "abc",
+                status: "uploaded",
+                current_version: 1,
+                document_type_slug: null,
+                uploaded_by_user_id: "u1",
+                tags: [],
+                metadata_json: {},
+                last_error: null,
+                created_at: "2026-12-01T00:00:00Z",
+                updated_at: "2026-12-01T00:00:00Z",
+              }),
+              { status: 201, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ total: 0, items: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <DocumentsPage />
+      </QueryClientProvider>,
+    );
+
+    const fileInput = (await screen.findByLabelText(
+      /document file/i,
+    )) as HTMLInputElement;
+    const titleInput = screen.getByLabelText(
+      /title \(optional\)/i,
+    ) as HTMLInputElement;
+    const submitBtn = screen.getByRole("button", { name: /upload document/i });
+    expect(submitBtn).toBeDisabled();
+
+    const user = userEvent.setup();
+    const sampleFile = new File(["invoice content"], "inv.txt", {
+      type: "text/plain",
+    });
+    await user.upload(fileInput, sampleFile);
+    await user.type(titleInput, "Q4 Hosting Invoice");
+
+    expect(titleInput.value).toBe("Q4 Hosting Invoice");
+    expect(fileInput.files?.[0]?.name).toBe("inv.txt");
+    expect(submitBtn).toBeEnabled();
+
+    fireEvent.submit(submitBtn.closest("form")!);
+
+    expect(
+      await screen.findByText(/uploaded "Q4 Hosting Invoice"/i),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(titleInput.value).toBe("");
+      expect(fileInput.value).toBe("");
+      expect(submitBtn).toBeDisabled();
+    });
+  });
+
+  it("preserves selected file and title when document upload fails", async () => {
+    useOrgStore.getState().setActiveOrgId("org-1");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url.includes("/api/v1/organizations/current")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                id: "org-1",
+                name: "Org One",
+                slug: "org-one",
+                role: "admin",
+                created_at: "2026-12-01T00:00:00Z",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        if (url.includes("/api/v1/documents") && init?.method === "POST") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: "validation_error",
+                  message: "Unsupported file format.",
+                },
+              }),
+              { status: 400, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ total: 0, items: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <DocumentsPage />
+      </QueryClientProvider>,
+    );
+
+    const fileInput = (await screen.findByLabelText(
+      /document file/i,
+    )) as HTMLInputElement;
+    const titleInput = screen.getByLabelText(
+      /title \(optional\)/i,
+    ) as HTMLInputElement;
+    const submitBtn = screen.getByRole("button", { name: /upload document/i });
+
+    const user = userEvent.setup();
+    const badFile = new File(["bad"], "bad.bin", {
+      type: "application/octet-stream",
+    });
+    await user.upload(fileInput, badFile);
+    await user.type(titleInput, "Keep My Title");
+    fireEvent.submit(submitBtn.closest("form")!);
+
+    expect(
+      await screen.findByText(/unsupported file format/i),
+    ).toBeInTheDocument();
+    expect(titleInput.value).toBe("Keep My Title");
+    expect(fileInput.files?.[0]?.name).toBe("bad.bin");
+    expect(submitBtn).toBeEnabled();
   });
 });

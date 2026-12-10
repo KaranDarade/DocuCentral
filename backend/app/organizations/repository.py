@@ -1,5 +1,6 @@
 """Database repository for organizations and memberships."""
 
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import delete, func, select, text, update
@@ -128,14 +129,32 @@ class OrganizationRepository:
         return list((await session.execute(stmt)).scalars().all())
 
     @staticmethod
+    async def acquire_invite_lock(
+        session: AsyncSession, *, organization_id: UUID, email: str
+    ) -> None:
+        """Serialize invite mutations per (organization_id, lowercase email) within TX."""
+        lock_key = f"org_invite:{organization_id}:{email.lower()}"
+        await session.execute(
+            text("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext(:lock_key))"),
+            {"lock_key": lock_key},
+        )
+
+    @staticmethod
     async def get_active_invite_for_email(
         session: AsyncSession, *, organization_id: UUID, email: str
     ) -> OrganizationInvite | None:
-        stmt = select(OrganizationInvite).where(
-            OrganizationInvite.organization_id == organization_id,
-            OrganizationInvite.email == email.lower(),
-            OrganizationInvite.accepted_at.is_(None),
-            OrganizationInvite.revoked_at.is_(None),
+        now = datetime.now(UTC)
+        stmt = (
+            select(OrganizationInvite)
+            .where(
+                OrganizationInvite.organization_id == organization_id,
+                func.lower(OrganizationInvite.email) == email.lower(),
+                OrganizationInvite.accepted_at.is_(None),
+                OrganizationInvite.revoked_at.is_(None),
+                OrganizationInvite.expires_at > now,
+            )
+            .order_by(OrganizationInvite.created_at.desc())
+            .limit(1)
         )
         return (await session.execute(stmt)).scalar_one_or_none()
 

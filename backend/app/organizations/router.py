@@ -259,6 +259,7 @@ async def create_invite(
         email=payload.email,
         role=payload.role,
         settings=settings,
+        replace_existing=payload.replace_existing,
     )
     await db.commit()
     return InviteResponse.model_validate(invite)

@@ -51,6 +51,7 @@ export interface InviteResponse {
   accepted_at: string | null;
   revoked_at: string | null;
   created_at: string;
+  status?: "pending" | "accepted" | "revoked" | "expired";
 }
 
 export interface InvitePreviewResponse {

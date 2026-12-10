@@ -9,6 +9,10 @@ const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   "upgrade",
   "host",
   "content-length",
+  // Never forward client-supplied IP headers; Next.js cannot authenticate client IP here.
+  "x-real-ip",
+  "x-forwarded-for",
+  "forwarded",
 ]);
 
 const HOP_BY_HOP_RESPONSE_HEADERS = new Set([

@@ -10,7 +10,7 @@ from typing import BinaryIO, cast
 from uuid import UUID
 
 from fastapi import UploadFile
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.service import AuditService
@@ -25,6 +25,7 @@ from app.processing.models import ProcessingJob, UploadIntentStatus
 from app.processing.repository import JobRepository
 from app.reviews.models import ReviewTask
 from app.storage.backend import LocalStorageBackend, StorageBackend, get_storage_backend
+from app.workflows.models import WorkflowRule
 
 
 async def _upload_file_chunks(
@@ -187,6 +188,37 @@ class DocumentService:
                 "sha256": stored.sha256,
             },
         )
+        has_upload_rule = (
+            await db.execute(
+                select(WorkflowRule.id)
+                .where(
+                    WorkflowRule.organization_id == organization_id,
+                    WorkflowRule.trigger_event == "document.uploaded",
+                    WorkflowRule.is_active.is_(True),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if has_upload_rule is not None:
+            await JobRepository.enqueue_idempotent(
+                db,
+                organization_id=organization_id,
+                document_id=doc.id,
+                document_ver=1,
+                job_type="dispatch_workflow_event",
+                content_sha256=stored.sha256,
+                payload={
+                    "trigger_event": "document.uploaded",
+                    "document_ver": 1,
+                    "event_data": {
+                        "status": doc.status.value,
+                        "document_type_slug": doc.document_type_slug,
+                        "mime_type": doc.mime_type,
+                        "size_bytes": doc.size_bytes,
+                    },
+                },
+                priority=10,
+            )
         await db.commit()
         return doc, version
 
@@ -328,10 +360,10 @@ class DocumentService:
             db,
             organization_id=organization_id,
             actor_user_id=actor.id,
-            action="document.deleted",
+            action="document.archived",
             resource_type="document",
             resource_id=str(doc.id),
-            metadata={"filename": doc.original_filename},
+            metadata={"filename": doc.original_filename, "title": doc.title},
         )
         await db.commit()
 

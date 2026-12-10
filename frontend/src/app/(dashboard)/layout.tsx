@@ -32,6 +32,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Alert } from "@/components/ui/alert";
+import { DocuCentralBrand } from "@/components/brand/docucentral-logo";
 import { cn } from "@/lib/utils";
 
 const workspaceNav = [
@@ -181,10 +182,14 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
   }
 
   if (authQuery.isError || !authQuery.data) {
+    const isUnauthenticated =
+      authQuery.error instanceof ApiError && authQuery.error.status === 401;
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] p-4">
-        <Alert variant="error">
-          Unable to verify session. Redirecting to sign in...
+        <Alert variant={isUnauthenticated ? "info" : "error"}>
+          {isUnauthenticated
+            ? "Session ended. Redirecting to sign in..."
+            : "Unable to verify session. Redirecting to sign in..."}
         </Alert>
       </div>
     );
@@ -204,19 +209,12 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
     <div className="flex h-full flex-col justify-between bg-white px-3 py-4">
       <div className="space-y-6">
         <div className="flex items-center justify-between px-2">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-md bg-[#0F766E] text-white">
-              <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-            </div>
-            <div>
-              <span className="block text-sm font-semibold text-[#111827]">
-                DocuCentral
-              </span>
-              <span className="block text-[11px] text-slate-500">
-                Document Intelligence
-              </span>
-            </div>
-          </div>
+          <DocuCentralBrand
+            size={32}
+            subtitle="Document Intelligence"
+            titleClassName="text-sm"
+            subtitleClassName="text-[11px]"
+          />
           <button
             type="button"
             className="rounded p-1 text-slate-500 hover:bg-slate-100 lg:hidden"
@@ -345,7 +343,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
                 ) : (
                   orgs.map((org) => (
                     <option key={org.id} value={org.id}>
-                      {org.name} ({org.role})
+                      {org.name} ({org.role} · {org.slug})
                     </option>
                   ))
                 )}

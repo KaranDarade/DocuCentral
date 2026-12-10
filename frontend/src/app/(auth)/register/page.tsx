@@ -18,12 +18,21 @@ import {
 } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
+import { PasswordInput } from "@/components/ui/password-input";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 
 const registerSchema = z.object({
-  full_name: z.string().min(2, "Full name must be at least 2 characters."),
-  email: z.string().email("Enter a valid email address."),
+  full_name: z
+    .string()
+    .trim()
+    .min(1, "Full name is required.")
+    .min(2, "Full name must be at least 2 characters."),
+  email: z
+    .string()
+    .trim()
+    .min(1, "Email is required.")
+    .email("Enter a valid email address."),
   password: z
     .string()
     .min(10, "Password must be at least 10 characters.")
@@ -104,9 +113,8 @@ export default function RegisterPage() {
 
           <div className="space-y-1.5">
             <Label htmlFor="password">Password</Label>
-            <Input
+            <PasswordInput
               id="password"
-              type="password"
               autoComplete="new-password"
               {...register("password")}
             />

@@ -449,6 +449,12 @@ async def run_worker_forever(
                 job, session_factory=factory, settings=cfg
             ),
         )
+        worker.register_handler(
+            "dispatch_workflow_event",
+            lambda job: WorkflowService.execute_workflow_dispatch_job(
+                job, session_factory=factory, settings=cfg
+            ),
+        )
     logger.info(
         "worker_started",
         worker_id=cfg.worker_id,

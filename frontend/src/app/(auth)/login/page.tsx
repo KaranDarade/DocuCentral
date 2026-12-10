@@ -5,10 +5,11 @@ import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
 import type { AuthResponse } from "@/types/api";
+import { LoginTransitionOverlay } from "@/components/brand/login-transition-overlay";
 import {
   Card,
   CardContent,
@@ -18,20 +19,51 @@ import {
 } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
+import { PasswordInput } from "@/components/ui/password-input";
 import { Button } from "@/components/ui/button";
 import { Alert } from "@/components/ui/alert";
 
 const loginSchema = z.object({
-  email: z.string().email("Enter a valid email address."),
+  email: z
+    .string()
+    .trim()
+    .min(1, "Email is required.")
+    .email("Enter a valid email address."),
   password: z.string().min(1, "Password is required."),
 });
 
 type LoginFormValues = z.infer<typeof loginSchema>;
 
+const LOGIN_TRANSITION_MS = 2000;
+
+function resolveSafeRedirectPath(): string {
+  if (typeof window === "undefined") {
+    return "/overview";
+  }
+  const params = new URLSearchParams(window.location.search);
+  const candidate = params.get("next") ?? params.get("redirect") ?? "";
+  if (candidate.startsWith("/") && !candidate.startsWith("//")) {
+    return candidate;
+  }
+  return "/overview";
+}
+
 export default function LoginPage() {
   const router = useRouter();
   const setActiveOrgId = useOrgStore((s) => s.setActiveOrgId);
   const [serverError, setServerError] = useState<string | null>(null);
+  const [transitioning, setTransitioning] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
 
   const {
     register,
@@ -42,6 +74,10 @@ export default function LoginPage() {
   });
 
   async function onSubmit(values: LoginFormValues) {
+    if (submittingRef.current || transitioning) {
+      return;
+    }
+    submittingRef.current = true;
     setServerError(null);
     try {
       const data = await apiFetch<AuthResponse>("/api/v1/auth/login", {
@@ -49,8 +85,17 @@ export default function LoginPage() {
         body: JSON.stringify(values),
       });
       setActiveOrgId(data.active_organization_id);
-      router.replace("/overview");
+      setTransitioning(true);
+      await new Promise<void>((resolve) => {
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          resolve();
+        }, LOGIN_TRANSITION_MS);
+      });
+      router.replace(resolveSafeRedirectPath());
     } catch (err) {
+      submittingRef.current = false;
+      setTransitioning(false);
       setServerError(
         err instanceof ApiError ? err.message : "Unable to sign in. Please try again.",
       );
@@ -58,7 +103,9 @@ export default function LoginPage() {
   }
 
   return (
-    <Card>
+    <>
+      <LoginTransitionOverlay visible={transitioning} />
+      <Card>
       <CardHeader>
         <CardTitle>Sign in to DocuCentral</CardTitle>
         <CardDescription>
@@ -93,9 +140,8 @@ export default function LoginPage() {
                 Forgot password?
               </Link>
             </div>
-            <Input
+            <PasswordInput
               id="password"
-              type="password"
               autoComplete="current-password"
               {...register("password")}
             />
@@ -104,8 +150,12 @@ export default function LoginPage() {
             )}
           </div>
 
-          <Button type="submit" className="w-full" disabled={isSubmitting}>
-            {isSubmitting ? "Signing in..." : "Sign in"}
+          <Button
+            type="submit"
+            className="w-full"
+            disabled={isSubmitting || transitioning}
+          >
+            {isSubmitting || transitioning ? "Signing in..." : "Sign in"}
           </Button>
         </form>
 
@@ -117,5 +167,6 @@ export default function LoginPage() {
         </p>
       </CardContent>
     </Card>
+    </>
   );
 }
