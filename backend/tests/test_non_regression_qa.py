@@ -934,14 +934,24 @@ async def test_audit_events_retained_indefinitely_across_retention_cleanup(
         "id"
     ]
 
-    # Backdate audit events beyond 8 years to prove no 90-day or 7-year purge deletes them
+    # Insert a historical audit event aged beyond 8 years to prove no purge deletes it
+    # (audit_events are append-only in DB, so UPDATE of existing created_at is forbidden)
     old_ts = datetime.now(UTC) - timedelta(days=3000)
     async with admin_session_factory() as db:
         await db.execute(
             text(
-                "UPDATE public.audit_events SET created_at = :old_ts WHERE organization_id = :org"
+                "INSERT INTO public.audit_events "
+                "(id, organization_id, actor_user_id, action, resource_type, resource_id, "
+                "metadata, created_at) "
+                "VALUES (:id, :org, NULL, 'legacy.historical_event', 'organization', "
+                ":res_id, '{}'::jsonb, :old_ts)"
             ),
-            {"old_ts": old_ts, "org": org_id},
+            {
+                "id": uuid.uuid4(),
+                "org": uuid.UUID(org_id),
+                "res_id": org_id,
+                "old_ts": old_ts,
+            },
         )
         await db.commit()
 
@@ -952,8 +962,9 @@ async def test_audit_events_retained_indefinitely_across_retention_cleanup(
     await worker.run_maintenance()
 
     rows = (await client.get("/api/v1/audit", headers={"X-Organization-Id": org_id})).json()
-    assert len(rows) >= 1
+    assert len(rows) >= 2
     assert any(ev["action"] == "organization.created" for ev in rows)
+    assert any(ev["action"] == "legacy.historical_event" for ev in rows)
 
 
 async def test_clean_snippet_excerpt_boundary_edge_cases() -> None:

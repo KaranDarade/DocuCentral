@@ -21,15 +21,25 @@ class AuditEvent(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     organization_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("organizations.id", ondelete="CASCADE"),
+        ForeignKey(
+            "organizations.id",
+            ondelete="RESTRICT",
+            name="fk_audit_events_organization_id_restrict",
+        ),
         nullable=False,
         index=True,
     )
     actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="SET NULL"),
+        ForeignKey(
+            "users.id",
+            ondelete="RESTRICT",
+            name="fk_audit_events_actor_user_id_restrict",
+        ),
         nullable=True,
     )
+    actor_name_snapshot: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    actor_email_snapshot: Mapped[str | None] = mapped_column(String(320), nullable=True)
     action: Mapped[str] = mapped_column(String(120), nullable=False)
     resource_type: Mapped[str] = mapped_column(String(80), nullable=False)
     resource_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -40,4 +50,24 @@ class AuditEvent(Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
 
-    __table_args__ = (Index("idx_audit_events_org_created", "organization_id", "created_at"),)
+    __table_args__ = (
+        Index("idx_audit_events_org_created", "organization_id", "created_at"),
+        Index(
+            "idx_audit_events_org_actor_created",
+            "organization_id",
+            "actor_user_id",
+            "created_at",
+        ),
+        Index(
+            "idx_audit_events_org_action_created",
+            "organization_id",
+            "action",
+            "created_at",
+        ),
+        Index(
+            "idx_audit_events_org_res_created",
+            "organization_id",
+            "resource_type",
+            "created_at",
+        ),
+    )

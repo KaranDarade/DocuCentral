@@ -106,6 +106,9 @@ class ProcessingJob(Base):
         DateTime(timezone=True), nullable=True
     )
     fencing_token: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    org_lifecycle_generation: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=1, server_default="1"
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utcnow
