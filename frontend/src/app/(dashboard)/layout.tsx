@@ -11,6 +11,7 @@ import {
   ClipboardList,
   FileText,
   GitBranch,
+  History,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -44,6 +45,7 @@ const workspaceNav = [
   { href: "/notifications", label: "Notifications", icon: Bell, adminOnly: false },
   { href: "/ai-ops", label: "AI Ops & Eval", icon: Activity, adminOnly: false },
   { href: "/team", label: "Team", icon: Users, adminOnly: false },
+  { href: "/activity", label: "Activity", icon: History, adminOnly: false },
   { href: "/audit", label: "Audit Log", icon: ClipboardList, adminOnly: true },
   { href: "/settings", label: "Settings", icon: Settings, adminOnly: false },
 ];

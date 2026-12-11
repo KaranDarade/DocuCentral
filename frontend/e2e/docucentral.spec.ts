@@ -140,7 +140,9 @@ test("full enterprise document lifecycle through browser UI", async ({
 
   await page.getByRole("link", { name: /audit log/i }).click();
   await expect(page).toHaveURL(/\/audit/);
-  await expect(page.getByText(/document\.uploaded/i)).toBeVisible();
+  await expect(
+    page.locator("span", { hasText: /^document\.uploaded$/i }).first(),
+  ).toBeVisible();
 
   // 10. Verify inline Blob preview, authenticated download filename, & multi-tab org isolation
   await page.getByRole("link", { name: /^documents$/i }).click();
@@ -432,4 +434,121 @@ test("PR #1 stabilization: full UI flows, mobile 375x812 visuals, Option A invit
   await expect(page).toHaveURL(/\/overview/, { timeout: 10_000 });
   expect(Date.now() - loginStart).toBeGreaterThanOrEqual(1700);
   await expect(page.locator("aside").getByTestId("docucentral-logo-mark")).toBeVisible();
+});
+
+test("PR #2 Stage 2 detailed audit log and personal activity RBAC", async ({
+  browser,
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const ts = Date.now();
+  const adminEmail = `audit-admin-${ts}@acme.com`;
+  const shotDir = process.env.E2E_SCREENSHOT_DIR;
+  async function saveShot(name: string) {
+    if (!shotDir) return;
+    await page.screenshot({ path: path.join(shotDir, name), fullPage: false });
+  }
+
+  // 1. Register Admin & create org + upload + archive document
+  await page.goto("/register");
+  await page.getByLabel(/full name/i).fill("Audit Admin E2E");
+  await page.getByLabel(/work email/i).fill(adminEmail);
+  await page.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await page.getByRole("button", { name: /create account/i }).click();
+  await expect(page).toHaveURL(/\/overview/);
+  await page.getByLabel("Organization name").fill("Audit Stage2 E2E Org");
+  await page.getByRole("button", { name: /create organization/i }).click();
+  await expect(page.getByLabel("Active Organization")).toContainText(
+    "Audit Stage2 E2E Org",
+  );
+
+  await page.getByRole("link", { name: /^documents$/i }).click();
+  await page.locator("#doc-file").setInputFiles({
+    name: "stage2_audit_doc.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("Vendor: Audit Corp\nTotal: $420.00", "utf-8"),
+  });
+  await page.getByRole("button", { name: /upload document/i }).click();
+  await expect(
+    page.getByRole("link", { name: "stage2_audit_doc.txt" }),
+  ).toBeVisible();
+
+  await page.getByRole("link", { name: "stage2_audit_doc.txt" }).click();
+  await page.getByRole("button", { name: /^archive$/i }).click();
+  await page.getByRole("button", { name: /^confirm archive$/i }).click();
+  await expect(page).toHaveURL(/\/documents$/);
+
+  // 2. Open Detailed Audit Log: check actor snapshot, filename, Archived badge, search, details expansion
+  await page.getByRole("link", { name: /audit log/i }).click();
+  await expect(page).toHaveURL(/\/audit/);
+  await expect(page.getByText("Organization Audit Events")).toBeVisible();
+  await expect(
+    page.getByText(/Archived "stage2_audit_doc.txt" \(soft delete/i),
+  ).toBeVisible();
+  await expect(page.getByText("Archived", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Audit Admin E2E").first()).toBeVisible();
+  await expect(page.getByText(`(${adminEmail})`).first()).toBeVisible();
+
+  await page.getByRole("button", { name: /^details$/i }).first().click();
+  await expect(page.getByText("Sanitized Metadata", { exact: true })).toBeVisible();
+  await saveShot("10_audit_log_desktop.png");
+
+  await page.getByLabel("Search events").fill("stage2_audit_doc.txt");
+  await expect(
+    page.getByText(/Uploaded "stage2_audit_doc.txt"/i),
+  ).toBeVisible();
+
+  // Check mobile responsive /audit viewport
+  await page.setViewportSize({ width: 375, height: 812 });
+  const auditOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(auditOverflow).toBeLessThanOrEqual(2);
+  await saveShot("11_audit_log_mobile.png");
+
+  // 3. Open Personal Activity page as Admin
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.getByLabel("Search events").fill("");
+  await page.getByRole("link", { name: /^activity$/i }).click();
+  await expect(page).toHaveURL(/\/activity/);
+  await expect(page.getByText("Admin Visibility (Organization-Wide)")).toBeVisible();
+  await expect(page.getByText("Role: admin")).toBeVisible();
+  await saveShot("12_activity_admin_desktop.png");
+
+  // 4. Register Viewer in isolated browser context, Admin adds them via Team, verify /activity & /audit
+  const viewerEmail = `audit-viewer-${ts}@acme.com`;
+  const viewerCtx = await browser.newContext();
+  const viewerPage = await viewerCtx.newPage();
+  await viewerPage.goto("/register");
+  await viewerPage.getByLabel(/full name/i).fill("Viewer Stage2");
+  await viewerPage.getByLabel(/work email/i).fill(viewerEmail);
+  await viewerPage.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await viewerPage.getByRole("button", { name: /create account/i }).click();
+  await expect(viewerPage).toHaveURL(/\/overview/);
+
+  await page.getByRole("link", { name: /^team$/i }).click();
+  await expect(page).toHaveURL(/\/team/);
+  await page.locator("#invite-email").fill(viewerEmail);
+  await page.locator("#invite-role").selectOption("viewer");
+  await page.getByRole("button", { name: /add member/i }).click();
+  await expect(page.getByText(viewerEmail)).toBeVisible();
+
+  // Reload Viewer so activeOrgId picks up membership, then verify /activity & /audit restriction
+  await viewerPage.reload();
+  await expect(viewerPage.getByLabel("Active Organization")).toContainText(
+    "Audit Stage2 E2E Org",
+  );
+  await viewerPage.getByRole("link", { name: /^activity$/i }).click();
+  await expect(viewerPage).toHaveURL(/\/activity/);
+  await expect(
+    viewerPage.getByText("Viewer Visibility (Own Activity Only)"),
+  ).toBeVisible();
+  await expect(viewerPage.getByText("stage2_audit_doc.txt")).toHaveCount(0);
+
+  // Direct navigation to /audit displays Admin-only restriction with Personal Activity link
+  await viewerPage.goto("/audit");
+  await expect(
+    viewerPage.getByText(/restricted to organization administrators/i),
+  ).toBeVisible();
+  await viewerCtx.close();
 });

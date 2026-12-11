@@ -66,11 +66,25 @@ export interface AuditEventResponse {
   id: string;
   organization_id: string;
   actor_user_id: string | null;
+  actor_name: string;
+  actor_email?: string | null;
   action: string;
+  summary: string;
   resource_type: string;
   resource_id: string | null;
+  document_id?: string | null;
+  document_filename?: string | null;
+  document_is_archived?: boolean;
   metadata_json: Record<string, unknown>;
   created_at: string;
+}
+
+export interface AuditEventListResponse {
+  items: AuditEventResponse[];
+  total: number;
+  limit: number;
+  offset: number;
+  visibility_scope?: string | null;
 }
 
 export interface DocumentVersionResponse {
