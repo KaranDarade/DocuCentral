@@ -29,8 +29,27 @@ export interface OrganizationResponse {
   id: string;
   name: string;
   slug: string;
+  lifecycle_status?: string;
+  lifecycle_generation?: number;
+  deactivation_requested_at?: string | null;
+  deactivated_at?: string | null;
+  deactivation_reason?: string | null;
   created_at: string;
   role: OrgRole | null;
+}
+
+export interface OrgLifecycleStatusResponse {
+  id: string;
+  name: string;
+  slug: string;
+  lifecycle_status: string;
+  lifecycle_generation: number;
+  deactivation_requested_at: string | null;
+  deactivated_at: string | null;
+  deactivation_reason: string | null;
+  active_running_jobs: number;
+  active_execution_leases: number;
+  created_at: string;
 }
 
 export interface MemberResponse {

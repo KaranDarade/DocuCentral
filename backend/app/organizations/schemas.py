@@ -38,8 +38,38 @@ class OrganizationResponse(BaseModel):
     id: UUID
     name: str
     slug: str
+    lifecycle_status: str = "active"
+    lifecycle_generation: int = 1
+    deactivation_requested_at: datetime | None = None
+    deactivated_at: datetime | None = None
+    deactivation_reason: str | None = None
     created_at: datetime
     role: str | None = None
+
+
+class DeactivateOrgRequest(BaseModel):
+    confirm_name: str = Field(min_length=1, max_length=200)
+    confirm_slug: str = Field(min_length=1, max_length=120)
+    current_password: str = Field(min_length=1, max_length=256)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class RestoreOrgRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+
+
+class OrgLifecycleStatusResponse(BaseModel):
+    id: UUID
+    name: str
+    slug: str
+    lifecycle_status: str
+    lifecycle_generation: int
+    deactivation_requested_at: datetime | None = None
+    deactivated_at: datetime | None = None
+    deactivation_reason: str | None = None
+    active_running_jobs: int = 0
+    active_execution_leases: int = 0
+    created_at: datetime
 
 
 class MemberResponse(BaseModel):

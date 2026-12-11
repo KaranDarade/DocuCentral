@@ -129,7 +129,7 @@ test("full enterprise document lifecycle through browser UI", async ({
 
   await page.getByRole("link", { name: /^settings$/i }).click();
   await expect(page).toHaveURL(/\/settings/, { timeout: 20_000 });
-  await page.getByLabel("Slug").fill("service_order");
+  await page.getByLabel("Slug", { exact: true }).fill("service_order");
   await page.getByLabel("Display Name").fill("Service Order");
   await page.getByRole("button", { name: /create document type/i }).click();
   await expect(page.getByText(/service_order/i)).toBeVisible();
@@ -551,4 +551,32 @@ test("PR #2 Stage 2 detailed audit log and personal activity RBAC", async ({
     viewerPage.getByText(/restricted to organization administrators/i),
   ).toBeVisible();
   await viewerCtx.close();
+
+  // 5. Stage 3 Organization Deactivation & Self-Service Restoration via Settings Danger Zone
+  await page.getByRole("link", { name: /^settings$/i }).click();
+  await expect(page).toHaveURL(/\/settings/);
+  const orgSlug = await page
+    .getByLabel("Organization Slug", { exact: true })
+    .inputValue();
+  expect(orgSlug).toBeTruthy();
+
+  await page.getByLabel("Confirm Organization Name").fill("Audit Stage2 E2E Org");
+  await page.getByLabel("Confirm Organization Slug").fill(orgSlug);
+  await page.getByLabel("Administrator Password").fill("StrongPassword123!");
+  await page.getByLabel("Reason (optional)").fill("E2E Stage 3 test");
+  await page.getByRole("button", { name: /deactivate organization/i }).click();
+  await expect(page.getByText(/has been deactivated\./i)).toBeVisible();
+  await expect(
+    page.getByText("Deactivated & Draining Organizations"),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: /restore organization/i }).click();
+  await page
+    .getByLabel(new RegExp(`Confirm Password to Restore.*${orgSlug}`, "i"))
+    .fill("StrongPassword123!");
+  await page.getByRole("button", { name: /confirm restore/i }).click();
+  await expect(page.getByText(/restored and active\./i)).toBeVisible();
+  await expect(page.getByLabel("Active Organization")).toContainText(
+    "Audit Stage2 E2E Org",
+  );
 });

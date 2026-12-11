@@ -86,10 +86,17 @@ class AuthService:
         if needs_rehash(user.password_hash):
             user.password_hash = hash_password(password)
 
-        # Default active organization: user's earliest membership if any
+        from app.organizations.models import Organization
+
+        # Default active organization: user's earliest active membership if any
         org_stmt = (
             select(OrganizationMember.organization_id)
-            .where(OrganizationMember.user_id == user.id)
+            .join(Organization, Organization.id == OrganizationMember.organization_id)
+            .where(
+                OrganizationMember.user_id == user.id,
+                Organization.lifecycle_status == "active",
+                Organization.deactivated_at.is_(None),
+            )
             .order_by(OrganizationMember.created_at.asc())
             .limit(1)
         )
@@ -154,9 +161,17 @@ class AuthService:
         user_agent: str | None = None,
     ) -> tuple[Session, str]:
         """Verify membership and rotate session token with updated active_organization_id."""
-        stmt = select(OrganizationMember).where(
-            OrganizationMember.organization_id == target_org_id,
-            OrganizationMember.user_id == user.id,
+        from app.organizations.models import Organization
+
+        stmt = (
+            select(OrganizationMember)
+            .join(Organization, Organization.id == OrganizationMember.organization_id)
+            .where(
+                OrganizationMember.organization_id == target_org_id,
+                OrganizationMember.user_id == user.id,
+                Organization.lifecycle_status == "active",
+                Organization.deactivated_at.is_(None),
+            )
         )
         membership = (await db.execute(stmt)).scalar_one_or_none()
         if membership is None:

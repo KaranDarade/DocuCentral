@@ -9,6 +9,7 @@ import type {
   AuthResponse,
   DocumentTypeResponse,
   OrganizationResponse,
+  OrgLifecycleStatusResponse,
   SessionResponse,
 } from "@/types/api";
 import {
@@ -50,6 +51,18 @@ export default function SettingsPage() {
   const [editDocTypeFieldsJson, setEditDocTypeFieldsJson] = useState("[]");
   const [editDocTypeActive, setEditDocTypeActive] = useState(true);
   const [savingDocType, setSavingDocType] = useState(false);
+  const [savingOrg, setSavingOrg] = useState(false);
+
+  // Organization lifecycle (Danger Zone deactivation & restore) state
+  const [deactivateName, setDeactivateName] = useState("");
+  const [deactivateSlug, setDeactivateSlug] = useState("");
+  const [deactivatePassword, setDeactivatePassword] = useState("");
+  const [deactivateReason, setDeactivateReason] = useState("");
+  const [deactivating, setDeactivating] = useState(false);
+  const [drainingOrg, setDrainingOrg] = useState<OrgLifecycleStatusResponse | null>(null);
+  const [restoreTargetId, setRestoreTargetId] = useState<string | null>(null);
+  const [restorePassword, setRestorePassword] = useState("");
+  const [restoringId, setRestoringId] = useState<string | null>(null);
 
   const BUILTIN_DOC_TYPE_SLUGS = new Set([
     "invoice",
@@ -81,9 +94,30 @@ export default function SettingsPage() {
     enabled: Boolean(activeOrgId),
   });
 
+  const deactivatedOrgsQuery = useQuery({
+    queryKey: ["orgs", "deactivated"],
+    queryFn: () =>
+      apiFetch<OrgLifecycleStatusResponse[]>("/api/v1/organizations/deactivated"),
+    enabled: authQuery.isSuccess,
+  });
+
+  const deactivatedOrgs = Array.isArray(deactivatedOrgsQuery.data)
+    ? deactivatedOrgsQuery.data
+    : [];
+
   const currentOrgName = nameOverride ?? orgQuery.data?.name ?? "";
   const currentFullName = fullNameOverride ?? authQuery.data?.user.full_name ?? "";
   const isAdmin = orgQuery.data?.role === "admin";
+  const orgNameTrimmed = currentOrgName.trim();
+  const orgNameChanged =
+    orgNameTrimmed.length >= 2 &&
+    orgNameTrimmed !== (orgQuery.data?.name ?? "").trim();
+  const deactivateConfirmationValid = Boolean(
+    orgQuery.data &&
+      deactivateName.trim() === orgQuery.data.name &&
+      deactivateSlug.trim() === orgQuery.data.slug &&
+      deactivatePassword.length > 0,
+  );
 
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
@@ -161,12 +195,14 @@ export default function SettingsPage() {
 
   async function handleSaveOrg(e: React.FormEvent) {
     e.preventDefault();
+    if (!orgNameChanged || savingOrg) return;
     setMsg(null);
     setErr(null);
+    setSavingOrg(true);
     try {
       await apiFetch<OrganizationResponse>("/api/v1/organizations/current", {
         method: "PATCH",
-        body: JSON.stringify({ name: currentOrgName }),
+        body: JSON.stringify({ name: orgNameTrimmed }),
       });
       setNameOverride(null);
       setMsg("Organization settings updated.");
@@ -178,6 +214,157 @@ export default function SettingsPage() {
           ? error.message
           : "Unable to update organization.",
       );
+    } finally {
+      setSavingOrg(false);
+    }
+  }
+
+  function removeOrgFromActiveCache(targetOrgId: string) {
+    const existing = queryClient.getQueryData<OrganizationResponse[]>([
+      "organizations",
+    ]);
+    if (Array.isArray(existing)) {
+      const remaining = existing.filter((o) => o.id !== targetOrgId);
+      queryClient.setQueryData(["organizations"], remaining);
+      if (activeOrgId === targetOrgId) {
+        setActiveOrgId(remaining[0]?.id ?? null);
+      }
+      return;
+    }
+    if (activeOrgId === targetOrgId) {
+      setActiveOrgId(null);
+    }
+  }
+
+  function addRestoredOrgToActiveCache(restored: OrganizationResponse) {
+    const existing = queryClient.getQueryData<OrganizationResponse[]>([
+      "organizations",
+    ]);
+    if (Array.isArray(existing)) {
+      const next = existing.some((o) => o.id === restored.id)
+        ? existing.map((o) => (o.id === restored.id ? restored : o))
+        : [...existing, restored];
+      queryClient.setQueryData(["organizations"], next);
+    }
+    setActiveOrgId(restored.id);
+  }
+
+  async function refreshLifecycleQueries() {
+    await queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
+    await queryClient.invalidateQueries({ queryKey: ["organizations"] });
+    await queryClient.invalidateQueries({ queryKey: ["org"] });
+    await queryClient.invalidateQueries({ queryKey: ["orgs", "deactivated"] });
+  }
+
+  async function submitDeactivate(targetOrgId: string) {
+    if (deactivating) return;
+    setMsg(null);
+    setErr(null);
+    setDeactivating(true);
+    try {
+      const res = await apiFetch<OrgLifecycleStatusResponse>(
+        `/api/v1/organizations/${targetOrgId}/deactivate`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            confirm_name: deactivateName.trim(),
+            confirm_slug: deactivateSlug.trim(),
+            current_password: deactivatePassword,
+            reason: deactivateReason.trim() || null,
+          }),
+        },
+      );
+      setDrainingOrg(null);
+      setDeactivateName("");
+      setDeactivateSlug("");
+      setDeactivatePassword("");
+      setDeactivateReason("");
+      removeOrgFromActiveCache(res.id);
+      setMsg(
+        `Organization "${res.name}" (${res.slug}) has been deactivated. Historical documents, workflows, and audit records are preserved.`,
+      );
+      await refreshLifecycleQueries();
+    } catch (error) {
+      if (
+        error instanceof ApiError &&
+        error.status === 409 &&
+        error.code === "org_deactivation_draining"
+      ) {
+        try {
+          const snap = await apiFetch<OrgLifecycleStatusResponse>(
+            `/api/v1/organizations/${targetOrgId}/lifecycle`,
+          );
+          setDrainingOrg(snap);
+        } catch {
+          // fallback if status fetch fails
+        }
+        removeOrgFromActiveCache(targetOrgId);
+        setErr(error.message);
+        await refreshLifecycleQueries();
+      } else {
+        setErr(
+          error instanceof ApiError
+            ? error.message
+            : "Unable to deactivate organization.",
+        );
+      }
+    } finally {
+      setDeactivating(false);
+    }
+  }
+
+  async function handleDeactivateOrg(e: React.FormEvent) {
+    e.preventDefault();
+    const targetId = drainingOrg?.id ?? orgQuery.data?.id ?? activeOrgId;
+    if (!targetId) return;
+    await submitDeactivate(targetId);
+  }
+
+  async function handleCheckDrainStatus(orgId: string) {
+    setErr(null);
+    try {
+      const snap = await apiFetch<OrgLifecycleStatusResponse>(
+        `/api/v1/organizations/${orgId}/lifecycle`,
+      );
+      setDrainingOrg(snap.lifecycle_status === "deactivating" ? snap : null);
+      await queryClient.invalidateQueries({ queryKey: ["orgs", "deactivated"] });
+    } catch (error) {
+      setErr(
+        error instanceof ApiError
+          ? error.message
+          : "Unable to inspect organization lifecycle status.",
+      );
+    }
+  }
+
+  async function handleRestoreOrg(e: React.FormEvent, orgId: string) {
+    e.preventDefault();
+    if (restoringId || !restorePassword) return;
+    setMsg(null);
+    setErr(null);
+    setRestoringId(orgId);
+    try {
+      const restored = await apiFetch<OrganizationResponse>(
+        `/api/v1/organizations/${orgId}/restore`,
+        {
+          method: "POST",
+          body: JSON.stringify({ current_password: restorePassword }),
+        },
+      );
+      setRestoreTargetId(null);
+      setRestorePassword("");
+      setDrainingOrg(null);
+      addRestoredOrgToActiveCache(restored);
+      setMsg(`Organization "${restored.name}" (${restored.slug}) restored and active.`);
+      await refreshLifecycleQueries();
+    } catch (error) {
+      setErr(
+        error instanceof ApiError
+          ? error.message
+          : "Unable to restore organization.",
+      );
+    } finally {
+      setRestoringId(null);
     }
   }
 
@@ -418,7 +605,26 @@ export default function SettingsPage() {
                   onChange={(e) => setNameOverride(e.target.value)}
                 />
               </div>
-              {isAdmin && <Button type="submit">Save Changes</Button>}
+              <div className="space-y-1.5">
+                <Label htmlFor="org-slug">Organization Slug</Label>
+                <Input
+                  id="org-slug"
+                  value={orgQuery.data?.slug ?? ""}
+                  disabled
+                  readOnly
+                />
+                <p className="text-xs text-slate-500">
+                  Stable unique identifier (preserved across renames).
+                </p>
+              </div>
+              {isAdmin && (
+                <Button
+                  type="submit"
+                  disabled={savingOrg || !orgNameChanged}
+                >
+                  {savingOrg ? "Saving..." : "Save Changes"}
+                </Button>
+              )}
             </form>
           </CardContent>
         </Card>
@@ -670,6 +876,235 @@ export default function SettingsPage() {
           </div>
         </CardContent>
       </Card>
+
+      {drainingOrg && (
+        <Card className="border-amber-300">
+          <CardHeader>
+            <CardTitle className="text-amber-900">
+              Deactivation In Progress ({drainingOrg.name} · {drainingOrg.slug})
+            </CardTitle>
+            <CardDescription>
+              Workspace API access is frozen while active background jobs and
+              AI streams finish draining.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <Alert variant="warning">
+              <p className="text-xs">
+                Active running jobs: {drainingOrg.active_running_jobs} · Active
+                execution leases: {drainingOrg.active_execution_leases}
+              </p>
+            </Alert>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                disabled={deactivating || !deactivatePassword}
+                onClick={() => submitDeactivate(drainingOrg.id)}
+              >
+                {deactivating
+                  ? "Finalizing..."
+                  : "Retry Finalize Deactivation"}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => handleCheckDrainStatus(drainingOrg.id)}
+              >
+                Refresh Drain Status
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {activeOrgId && isAdmin && orgQuery.data && (
+        <Card className="border-rose-200">
+          <CardHeader>
+            <CardTitle className="text-rose-800">
+              Organization Danger Zone
+            </CardTitle>
+            <CardDescription>
+              Deactivating freezes access immediately, drains active jobs and AI
+              streams, revokes pending invitations, and preserves documents,
+              workflows, review tasks, and audit history for future restoration.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <Alert variant="warning">
+              Confirm both the exact organization name{" "}
+              <span className="font-semibold">{orgQuery.data.name}</span> and
+              slug{" "}
+              <span className="font-mono font-semibold">
+                {orgQuery.data.slug}
+              </span>{" "}
+              to prevent deactivating the wrong workspace.
+            </Alert>
+
+            <form
+              onSubmit={handleDeactivateOrg}
+              className="max-w-lg space-y-3"
+            >
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="deactivate-confirm-name">
+                    Confirm Organization Name
+                  </Label>
+                  <Input
+                    id="deactivate-confirm-name"
+                    placeholder={orgQuery.data.name}
+                    value={deactivateName}
+                    onChange={(e) => setDeactivateName(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="deactivate-confirm-slug">
+                    Confirm Organization Slug
+                  </Label>
+                  <Input
+                    id="deactivate-confirm-slug"
+                    placeholder={orgQuery.data.slug}
+                    value={deactivateSlug}
+                    onChange={(e) => setDeactivateSlug(e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="deactivate-password">
+                  Administrator Password
+                </Label>
+                <PasswordInput
+                  id="deactivate-password"
+                  value={deactivatePassword}
+                  onChange={(e) => setDeactivatePassword(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="deactivate-reason">Reason (optional)</Label>
+                <Input
+                  id="deactivate-reason"
+                  placeholder="Workspace archived / handoff complete"
+                  value={deactivateReason}
+                  onChange={(e) => setDeactivateReason(e.target.value)}
+                  maxLength={500}
+                />
+              </div>
+              <Button
+                type="submit"
+                variant="destructive"
+                disabled={deactivating || !deactivateConfirmationValid}
+              >
+                {deactivating
+                  ? "Deactivating Organization..."
+                  : "Deactivate Organization"}
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+      )}
+
+      {deactivatedOrgs.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Deactivated &amp; Draining Organizations</CardTitle>
+            <CardDescription>
+              Restore deactivated organizations you administer without losing
+              documents, workflows, or audit history.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="divide-y divide-slate-100">
+            {deactivatedOrgs.map((o) => {
+              const isDraining = o.lifecycle_status === "deactivating";
+              const hasActiveWork =
+                o.active_running_jobs > 0 || o.active_execution_leases > 0;
+              const isRestoringThis = restoreTargetId === o.id;
+              return (
+                <div key={o.id} className="space-y-3 py-3 text-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-[#111827]">
+                          {o.name}
+                        </span>
+                        <span className="font-mono text-xs text-slate-500">
+                          {o.slug}
+                        </span>
+                        <Badge variant={isDraining ? "warning" : "secondary"}>
+                          {isDraining ? "Deactivating (Draining)" : "Deactivated"}
+                        </Badge>
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        Generation {o.lifecycle_generation} · Running jobs:{" "}
+                        {o.active_running_jobs} · Execution leases:{" "}
+                        {o.active_execution_leases}
+                        {o.deactivation_reason
+                          ? ` · Reason: ${o.deactivation_reason}`
+                          : ""}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {isDraining && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handleCheckDrainStatus(o.id)}
+                        >
+                          Refresh Status
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={hasActiveWork || restoringId === o.id}
+                        onClick={() => {
+                          setRestoreTargetId(isRestoringThis ? null : o.id);
+                          setRestorePassword("");
+                        }}
+                      >
+                        {isRestoringThis ? "Cancel" : "Restore Organization"}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {isRestoringThis && (
+                    <form
+                      onSubmit={(e) => handleRestoreOrg(e, o.id)}
+                      className="flex flex-wrap items-end gap-3 rounded-md border border-slate-200 bg-slate-50 p-3"
+                    >
+                      <div className="min-w-[220px] flex-1 space-y-1">
+                        <Label htmlFor={`restore-password-${o.id}`}>
+                          Confirm Password to Restore {o.name} ({o.slug})
+                        </Label>
+                        <PasswordInput
+                          id={`restore-password-${o.id}`}
+                          value={restorePassword}
+                          onChange={(e) => setRestorePassword(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <Button
+                        type="submit"
+                        size="sm"
+                        disabled={restoringId === o.id || !restorePassword}
+                      >
+                        {restoringId === o.id
+                          ? "Restoring..."
+                          : "Confirm Restore"}
+                      </Button>
+                    </form>
+                  )}
+                </div>
+              );
+            })}
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }

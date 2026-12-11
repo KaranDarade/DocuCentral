@@ -51,6 +51,7 @@ _ACTION_METADATA_ALLOWLIST: dict[str, frozenset[str]] = {
             "new_role",
             "email",
             "reason",
+            "lifecycle_generation",
         }
     ),
     "rag.": frozenset(
@@ -230,6 +231,16 @@ def format_action_summary(
             f'Renamed organization from "{meta["old_name"]}" to "{meta["new_name"]}"'
             if meta.get("old_name") and meta.get("new_name")
             else "Updated organization settings"
+        ),
+        "organization.deactivated": (
+            f'Deactivated organization "{meta["name"]}"'
+            if meta.get("name")
+            else "Deactivated organization"
+        ),
+        "organization.restored": (
+            f'Restored organization "{meta["name"]}"'
+            if meta.get("name")
+            else "Restored organization"
         ),
         "organization.member_added": (
             f"Added member ({meta['role']})" if meta.get("role") else "Added member"

@@ -100,6 +100,10 @@ class Settings(BaseSettings):
     worker_lease_seconds: int = 120
     worker_max_concurrent_jobs: int = 1
 
+    # Organization deactivation & execution barrier
+    org_deactivation_drain_timeout_seconds: float = 15.0
+    org_execution_lease_ttl_seconds: int = 180
+
     # Storage & Document ingestion
     storage_backend: str = "local"  # "local" | "s3"
     local_storage_dir: str = "./data/storage"
@@ -288,7 +292,33 @@ class Settings(BaseSettings):
                 self.effective_embedding_provider(), env_var="EMBEDDING_PROVIDER"
             )
 
+        if self.worker_lease_seconds < _MIN_WORKER_LEASE_SECONDS:
+            raise ValueError(
+                f"WORKER_LEASE_SECONDS ({self.worker_lease_seconds}s) must be >= "
+                f"{_MIN_WORKER_LEASE_SECONDS}s so the 5.0s minimum heartbeat interval remains "
+                "safely shorter than one-third of the worker job lease duration."
+            )
+        if self.org_execution_lease_ttl_seconds < 1:
+            raise ValueError("ORG_EXECUTION_LEASE_TTL_SECONDS must be at least 1.")
+        heartbeat_interval = compute_worker_heartbeat_interval(self.worker_lease_seconds)
+        min_exec_ttl = max(float(self.worker_lease_seconds), heartbeat_interval * 2.0)
+        if float(self.org_execution_lease_ttl_seconds) < min_exec_ttl:
+            raise ValueError(
+                "ORG_EXECUTION_LEASE_TTL_SECONDS "
+                f"({self.org_execution_lease_ttl_seconds}s) must be >= {int(min_exec_ttl)}s "
+                "(at least max(WORKER_LEASE_SECONDS, 2 * worker heartbeat interval "
+                f"{heartbeat_interval:.1f}s)) so execution leases cannot expire before renewal."
+            )
+
         return self
+
+
+_MIN_WORKER_LEASE_SECONDS = 15
+
+
+def compute_worker_heartbeat_interval(worker_lease_seconds: int) -> float:
+    """Compute the worker lease heartbeat interval (one-third of lease, floored at 5s)."""
+    return max(5.0, float(worker_lease_seconds) / 3.0)
 
 
 @lru_cache

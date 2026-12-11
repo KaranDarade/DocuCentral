@@ -174,5 +174,6 @@ async def stream_conversation_message(
         question=payload.content,
         ai_provider=get_ai_provider(settings),
         top_k=payload.top_k,
+        lease_ttl_seconds=settings.org_execution_lease_ttl_seconds,
     )
     return StreamingResponse(events, media_type="text/event-stream")

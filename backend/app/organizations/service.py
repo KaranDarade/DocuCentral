@@ -1,24 +1,42 @@
 """Organization and membership business logic."""
 
+import asyncio
 import re
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.audit.service import AuditService
 from app.auth.email import get_email_provider
 from app.auth.models import Session, User
 from app.auth.repository import AuthRepository
 from app.core.config import Settings
-from app.core.database import set_tenant_context
-from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
-from app.core.security import generate_token, hash_token
-from app.organizations.models import Organization, OrganizationInvite, OrganizationMember
+from app.core.database import acquire_org_lifecycle_exclusive_lock, set_tenant_context
+from app.core.exceptions import (
+    AuthenticationError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    UnprocessableEntityError,
+)
+from app.core.security import generate_token, hash_token, verify_password
+from app.organizations.lifecycle import (
+    OrganizationDeactivatedError,
+    verify_org_active_for_commit,
+)
+from app.organizations.models import (
+    Organization,
+    OrganizationExecutionLease,
+    OrganizationInvite,
+    OrganizationMember,
+)
 from app.organizations.permissions import OrgRole
 from app.organizations.repository import OrganizationRepository
+from app.processing.models import JobStatus, ProcessingJob
 
 
 def _slugify(name: str) -> str:
@@ -347,6 +365,11 @@ class OrganizationService:
         assert isinstance(org_id, UUID) and isinstance(invite_id, UUID)
 
         await set_tenant_context(db, org_id)
+        try:
+            await verify_org_active_for_commit(db, organization_id=org_id)
+        except OrganizationDeactivatedError as exc:
+            raise NotFoundError("Invitation is no longer valid.") from exc
+
         stmt = (
             select(OrganizationInvite)
             .where(OrganizationInvite.id == invite_id, OrganizationInvite.organization_id == org_id)
@@ -387,3 +410,259 @@ class OrganizationService:
             metadata={"role": member.role},
         )
         return member
+
+    @staticmethod
+    async def list_deactivated_admin_orgs(db: AsyncSession, *, user_id: UUID) -> list[Organization]:
+        return await OrganizationRepository.list_deactivated_admin_orgs(db, user_id)
+
+    @staticmethod
+    async def count_active_barrier_work(
+        db: AsyncSession, *, organization_id: UUID
+    ) -> tuple[int, int]:
+        """Count unexpired running jobs and active execution leases for drain/restore checks."""
+        await set_tenant_context(db, organization_id)
+        now = datetime.now(UTC)
+        running_jobs = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(ProcessingJob)
+                    .where(
+                        ProcessingJob.organization_id == organization_id,
+                        ProcessingJob.status == JobStatus.RUNNING,
+                        ProcessingJob.lease_expires_at.is_not(None),
+                        ProcessingJob.lease_expires_at > now,
+                    )
+                )
+            ).scalar_one()
+        )
+        active_leases = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(OrganizationExecutionLease)
+                    .where(
+                        OrganizationExecutionLease.organization_id == organization_id,
+                        OrganizationExecutionLease.lease_expires_at > now,
+                    )
+                )
+            ).scalar_one()
+        )
+        return running_jobs, active_leases
+
+    @staticmethod
+    async def get_lifecycle_snapshot(
+        db: AsyncSession, *, org_id: UUID
+    ) -> tuple[Organization, int, int]:
+        org = (
+            await db.execute(select(Organization).where(Organization.id == org_id))
+        ).scalar_one_or_none()
+        if org is None:
+            raise NotFoundError("Organization not found.")
+        running_jobs, active_leases = await OrganizationService.count_active_barrier_work(
+            db, organization_id=org.id
+        )
+        return org, running_jobs, active_leases
+
+    @staticmethod
+    async def deactivate_organization(
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        org_id: UUID,
+        actor: User,
+        confirm_name: str,
+        confirm_slug: str,
+        current_password: str,
+        reason: str | None,
+        drain_timeout_seconds: float,
+    ) -> Organization:
+        """Two-phase deactivation barrier (TX-A -> Async Drain -> TX-B)."""
+        if not verify_password(current_password, actor.password_hash):
+            raise AuthenticationError("Incorrect password.")
+
+        clean_reason = reason.strip() if reason and reason.strip() else None
+
+        # Phase 1 — TX-A: Enter 'deactivating' barrier under exclusive org_lifecycle lock
+        async with session_factory() as db:
+            await acquire_org_lifecycle_exclusive_lock(db, org_id)
+            org = (
+                await db.execute(
+                    select(Organization).where(Organization.id == org_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if org is None:
+                raise NotFoundError("Organization not found.")
+
+            await set_tenant_context(db, org.id)
+            if confirm_name.strip() != org.name or confirm_slug.strip() != org.slug:
+                raise UnprocessableEntityError(
+                    "Organization name and slug confirmation must exactly match."
+                )
+
+            if org.lifecycle_status == "deactivated":
+                raise ConflictError(
+                    "Organization is already deactivated.", code="already_deactivated"
+                )
+
+            if org.lifecycle_status == "active":
+                org.lifecycle_status = "deactivating"
+                org.lifecycle_generation += 1
+                org.deactivation_requested_at = datetime.now(UTC)
+                org.deactivated_by_user_id = actor.id
+                org.deactivation_reason = clean_reason
+            elif (
+                org.lifecycle_status == "deactivating"
+                and clean_reason
+                and not org.deactivation_reason
+            ):
+                org.deactivation_reason = clean_reason
+            await db.commit()
+
+        # Phase 2 — Bounded async drain outside any DB transaction
+        deadline = time.monotonic() + max(0.05, drain_timeout_seconds)
+        drained = False
+        while True:
+            async with session_factory() as db:
+                running_jobs, active_leases = await OrganizationService.count_active_barrier_work(
+                    db, organization_id=org_id
+                )
+                await db.commit()
+            if running_jobs == 0 and active_leases == 0:
+                drained = True
+                break
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(min(0.15, max(0.02, deadline - time.monotonic())))
+
+        if not drained:
+            raise ConflictError(
+                "Organization deactivation is still draining in-flight operations; retry shortly.",
+                code="org_deactivation_draining",
+            )
+
+        # Phase 3 — TX-B: Finalize 'deactivated' once zero running jobs and zero leases exist
+        async with session_factory() as db:
+            await acquire_org_lifecycle_exclusive_lock(db, org_id)
+            org = (
+                await db.execute(
+                    select(Organization).where(Organization.id == org_id).with_for_update()
+                )
+            ).scalar_one_or_none()
+            if org is None:
+                raise NotFoundError("Organization not found.")
+
+            await set_tenant_context(db, org.id)
+            if org.lifecycle_status == "deactivated":
+                await db.commit()
+                return org
+
+            running_jobs, active_leases = await OrganizationService.count_active_barrier_work(
+                db, organization_id=org_id
+            )
+            if running_jobs > 0 or active_leases > 0:
+                await db.commit()
+                raise ConflictError(
+                    "Organization deactivation is draining new/active operations; retry shortly.",
+                    code="org_deactivation_draining",
+                )
+
+            now = datetime.now(UTC)
+            org.lifecycle_status = "deactivated"
+            org.deactivated_at = now
+            org.deactivated_by_user_id = actor.id
+
+            # Revoke pending invites & clear sessions referencing this organization
+            await db.execute(
+                update(OrganizationInvite)
+                .where(
+                    OrganizationInvite.organization_id == org_id,
+                    OrganizationInvite.accepted_at.is_(None),
+                    OrganizationInvite.revoked_at.is_(None),
+                )
+                .values(revoked_at=now)
+            )
+            await db.execute(
+                update(Session)
+                .where(Session.active_organization_id == org_id)
+                .values(active_organization_id=None)
+            )
+            await AuditService.record(
+                db,
+                organization_id=org.id,
+                actor_user_id=actor.id,
+                actor_user=actor,
+                action="organization.deactivated",
+                resource_type="organization",
+                resource_id=str(org.id),
+                metadata={
+                    "name": org.name,
+                    "slug": org.slug,
+                    "reason": org.deactivation_reason,
+                    "lifecycle_generation": org.lifecycle_generation,
+                },
+            )
+            await db.commit()
+            await db.refresh(org)
+            return org
+
+    @staticmethod
+    async def restore_organization(
+        db: AsyncSession,
+        *,
+        org_id: UUID,
+        actor: User,
+        session_id: UUID,
+        current_password: str,
+    ) -> Organization:
+        """Restore a deactivated (or drained deactivating) org under exclusive lock."""
+        if not verify_password(current_password, actor.password_hash):
+            raise AuthenticationError("Incorrect password.")
+
+        await acquire_org_lifecycle_exclusive_lock(db, org_id)
+        org = (
+            await db.execute(
+                select(Organization).where(Organization.id == org_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if org is None:
+            raise NotFoundError("Organization not found.")
+
+        await set_tenant_context(db, org.id)
+        if org.lifecycle_status == "active":
+            raise ConflictError("Organization is already active.", code="already_active")
+
+        running_jobs, active_leases = await OrganizationService.count_active_barrier_work(
+            db, organization_id=org_id
+        )
+        if running_jobs > 0 or active_leases > 0:
+            raise ConflictError(
+                "Cannot restore organization while previous jobs or execution leases remain open.",
+                code="org_deactivation_draining",
+            )
+
+        org.lifecycle_status = "active"
+        org.deactivated_at = None
+        org.deactivation_requested_at = None
+        org.deactivated_by_user_id = None
+        org.deactivation_reason = None
+        org.lifecycle_generation += 1
+
+        await db.execute(
+            update(Session).where(Session.id == session_id).values(active_organization_id=org.id)
+        )
+        await AuditService.record(
+            db,
+            organization_id=org.id,
+            actor_user_id=actor.id,
+            actor_user=actor,
+            action="organization.restored",
+            resource_type="organization",
+            resource_id=str(org.id),
+            metadata={
+                "name": org.name,
+                "slug": org.slug,
+                "lifecycle_generation": org.lifecycle_generation,
+            },
+        )
+        await db.flush()
+        return org

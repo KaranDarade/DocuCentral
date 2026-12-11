@@ -1,6 +1,7 @@
 """Workflow execution engine evaluating conditions, notifications, tagging, and signed webhooks."""
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import uuid
@@ -18,6 +19,11 @@ from app.core.database import set_tenant_context
 from app.core.exceptions import BadRequestError
 from app.documents.models import Document, DocumentStatus
 from app.notifications.models import Notification
+from app.organizations.lifecycle import (
+    acquire_execution_lease,
+    release_execution_lease,
+    verify_org_active_for_commit,
+)
 from app.processing.repository import JobRepository
 from app.workflows.models import WebhookDelivery, WorkflowExecution, WorkflowRule
 from app.workflows.ssrf import sign_webhook_payload, validate_webhook_url
@@ -206,6 +212,7 @@ class WorkflowService:
                                         event_type=trigger_event,
                                         payload_json=payload,
                                         response_status=None,
+                                        delivery_outcome="ssrf_blocked",
                                         success=False,
                                         error_message=err_msg[:1000],
                                     )
@@ -219,6 +226,7 @@ class WorkflowService:
                                     status_code,
                                     ok,
                                     inline_err,
+                                    delivery_outcome,
                                 ) = await WorkflowService._post_signed_webhook(
                                     validated_url=validated_url,
                                     payload=payload,
@@ -236,6 +244,7 @@ class WorkflowService:
                                         event_type=trigger_event,
                                         payload_json=payload,
                                         response_status=status_code,
+                                        delivery_outcome=delivery_outcome,
                                         success=ok,
                                         error_message=inline_err[:1000] if inline_err else None,
                                     )
@@ -314,6 +323,11 @@ class WorkflowService:
         )
 
         async with session_factory() as db:
+            await verify_org_active_for_commit(
+                db,
+                organization_id=job.organization_id,
+                expected_generation=job.org_lifecycle_generation,
+            )
             await set_tenant_context(db, job.organization_id)
             doc = (
                 await db.execute(
@@ -351,13 +365,15 @@ class WorkflowService:
         secret_key: str,
         delivery_key: str,
         http_client: httpx.AsyncClient | None = None,
-    ) -> tuple[int | None, bool, str | None]:
+    ) -> tuple[int | None, bool, str | None, str]:
+        """Post signed webhook and classify exact outcome for safe retry vs ambiguous timeout."""
         payload_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
         sig = sign_webhook_payload(secret_key, payload_bytes)
         headers = {
             "Content-Type": "application/json",
             "X-DocuCentral-Signature": sig,
             "X-DocuCentral-Delivery": delivery_key,
+            "Idempotency-Key": delivery_key,
         }
         try:
             if http_client is not None:
@@ -366,9 +382,34 @@ class WorkflowService:
                 async with httpx.AsyncClient(timeout=10.0) as client:
                     resp = await client.post(validated_url, content=payload_bytes, headers=headers)
             ok = 200 <= resp.status_code < 300
-            return resp.status_code, ok, None if ok else f"HTTP {resp.status_code}"
+            return (
+                resp.status_code,
+                ok,
+                None if ok else f"HTTP {resp.status_code}",
+                "succeeded" if ok else "http_error",
+            )
+        except (
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.ConnectError,
+            httpx.UnsupportedProtocol,
+            httpx.InvalidURL,
+        ) as exc:
+            # Connection never established / request never transmitted: safe to retry
+            return None, False, f"{type(exc).__name__}: {exc}", "connect_error"
+        except (
+            httpx.ReadTimeout,
+            httpx.WriteTimeout,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.CloseError,
+            httpx.RemoteProtocolError,
+            httpx.TimeoutException,
+        ) as exc:
+            # Payload may have been received by destination: never blindly auto-retry
+            return None, False, f"{type(exc).__name__}: {exc}", "ambiguous_timeout"
         except httpx.HTTPError as exc:
-            return None, False, f"{type(exc).__name__}: {exc}"
+            return None, False, f"{type(exc).__name__}: {exc}", "ambiguous_timeout"
 
     @staticmethod
     async def execute_webhook_delivery_job(
@@ -389,9 +430,18 @@ class WorkflowService:
         target_url = str(raw_payload.get("target_url") or "").strip()
         webhook_body = dict(raw_payload.get("payload") or {})
 
-        # TX1: Check delivery idempotency (prevent duplicate external delivery on lease retry)
+        # TX1: Acquire execution lease + check delivery idempotency
+        lease_id: UUID | None = None
+        already_delivered: UUID | None = None
         async with session_factory() as db:
-            await set_tenant_context(db, job.organization_id)
+            lease_id, _ = await acquire_execution_lease(
+                db,
+                organization_id=job.organization_id,
+                expected_generation=job.org_lifecycle_generation,
+                kind="worker_external",
+                holder_id=f"webhook:{job.id}",
+                ttl_seconds=settings.org_execution_lease_ttl_seconds,
+            )
             already_delivered = (
                 await db.execute(
                     select(WebhookDelivery.id)
@@ -406,70 +456,116 @@ class WorkflowService:
                 )
             ).scalar_one_or_none()
             await db.commit()
-        if already_delivered is not None:
-            logger.info(
-                "workflow_webhook_duplicate_skipped",
-                organization_id=str(job.organization_id),
-                execution_id=execution_id_str,
-            )
-            return
 
-        # Re-validate SSRF outside any DB transaction before network I/O
+        request_dispatched = False
+        validated_url = target_url[:500]
         try:
-            validated_url = await asyncio.to_thread(
-                validate_webhook_url,
-                target_url,
-                allow_private_ips=settings.webhook_allow_private_ips,
+            if already_delivered is not None:
+                logger.info(
+                    "workflow_webhook_duplicate_skipped",
+                    organization_id=str(job.organization_id),
+                    execution_id=execution_id_str,
+                )
+                return
+
+            # Re-validate SSRF outside any DB transaction before network I/O
+            try:
+                validated_url = await asyncio.to_thread(
+                    validate_webhook_url,
+                    target_url,
+                    allow_private_ips=settings.webhook_allow_private_ips,
+                )
+            except BadRequestError as exc:
+                ssrf_err = f"{type(exc).__name__}: {exc}"
+                await WorkflowService._record_webhook_attempt(
+                    session_factory=session_factory,
+                    organization_id=job.organization_id,
+                    execution_id_str=execution_id_str,
+                    rule_uuid=rule_uuid,
+                    target_url=target_url[:500],
+                    trigger_event=trigger_event,
+                    payload=webhook_body,
+                    response_status=None,
+                    delivery_outcome="ssrf_blocked",
+                    success=False,
+                    error_message=ssrf_err,
+                    final_failure=True,
+                )
+                raise NonRetryableJobError(ssrf_err) from exc
+
+            request_dispatched = True
+            (
+                response_status,
+                ok,
+                err_msg,
+                delivery_outcome,
+            ) = await WorkflowService._post_signed_webhook(
+                validated_url=validated_url,
+                payload=webhook_body,
+                secret_key=settings.secret_key,
+                delivery_key=job.idempotency_key,
+                http_client=http_client,
             )
-        except BadRequestError as exc:
-            ssrf_err = f"{type(exc).__name__}: {exc}"
+
+            retryable = not ok and (
+                delivery_outcome == "connect_error"
+                or (
+                    delivery_outcome == "http_error"
+                    and response_status is not None
+                    and (response_status >= 500 or response_status in {408, 429})
+                )
+            )
+            non_retryable = not ok and not retryable
+            final_failure = non_retryable or (retryable and job.attempts >= job.max_attempts)
+
             await WorkflowService._record_webhook_attempt(
                 session_factory=session_factory,
                 organization_id=job.organization_id,
                 execution_id_str=execution_id_str,
                 rule_uuid=rule_uuid,
-                target_url=target_url[:500],
+                target_url=validated_url[:500],
                 trigger_event=trigger_event,
                 payload=webhook_body,
-                response_status=None,
-                success=False,
-                error_message=ssrf_err,
-                final_failure=True,
+                response_status=response_status,
+                delivery_outcome=delivery_outcome,
+                success=ok,
+                error_message=err_msg,
+                final_failure=final_failure,
             )
-            raise NonRetryableJobError(ssrf_err) from exc
 
-        response_status, ok, err_msg = await WorkflowService._post_signed_webhook(
-            validated_url=validated_url,
-            payload=webhook_body,
-            secret_key=settings.secret_key,
-            delivery_key=job.idempotency_key,
-            http_client=http_client,
-        )
-
-        retryable = not ok and (
-            response_status is None or response_status >= 500 or response_status in {408, 429}
-        )
-        non_retryable = not ok and not retryable
-        final_failure = non_retryable or (retryable and job.attempts >= job.max_attempts)
-
-        await WorkflowService._record_webhook_attempt(
-            session_factory=session_factory,
-            organization_id=job.organization_id,
-            execution_id_str=execution_id_str,
-            rule_uuid=rule_uuid,
-            target_url=validated_url[:500],
-            trigger_event=trigger_event,
-            payload=webhook_body,
-            response_status=response_status,
-            success=ok,
-            error_message=err_msg,
-            final_failure=final_failure,
-        )
-
-        if non_retryable:
-            raise NonRetryableJobError(err_msg or "Webhook permanently rejected")
-        if retryable:
-            raise RuntimeError(err_msg or "Webhook delivery failed")
+            if non_retryable:
+                raise NonRetryableJobError(err_msg or f"Webhook failed ({delivery_outcome})")
+            if retryable:
+                raise RuntimeError(err_msg or "Webhook delivery failed")
+        except asyncio.CancelledError:
+            if request_dispatched:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(
+                        WorkflowService._record_webhook_attempt(
+                            session_factory=session_factory,
+                            organization_id=job.organization_id,
+                            execution_id_str=execution_id_str,
+                            rule_uuid=rule_uuid,
+                            target_url=validated_url[:500],
+                            trigger_event=trigger_event,
+                            payload=webhook_body,
+                            response_status=None,
+                            delivery_outcome="ambiguous_timeout",
+                            success=False,
+                            error_message="CancelledError: Webhook cancelled in flight",
+                            final_failure=True,
+                        )
+                    )
+            raise
+        finally:
+            if lease_id is not None:
+                await asyncio.shield(
+                    release_execution_lease(
+                        session_factory,
+                        organization_id=job.organization_id,
+                        lease_id=lease_id,
+                    )
+                )
 
     @staticmethod
     async def _record_webhook_attempt(
@@ -482,6 +578,7 @@ class WorkflowService:
         trigger_event: str,
         payload: dict[str, Any],
         response_status: int | None,
+        delivery_outcome: str,
         success: bool,
         error_message: str | None,
         final_failure: bool,
@@ -496,6 +593,7 @@ class WorkflowService:
                     event_type=trigger_event,
                     payload_json=payload,
                     response_status=response_status,
+                    delivery_outcome=delivery_outcome,
                     success=success,
                     error_message=error_message[:1000] if error_message else None,
                 )

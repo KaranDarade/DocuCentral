@@ -3,9 +3,10 @@
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.router import auth_rate_limiter
 from app.auth.schemas import MessageResponse
 from app.core.config import Settings, get_settings
 from app.core.dependencies import (
@@ -13,17 +14,24 @@ from app.core.dependencies import (
     OrgContext,
     get_auth_context,
     get_db,
+    require_current_org_admin_for_lifecycle,
+    require_org_admin_for_lifecycle,
     require_permission,
 )
+from app.core.rate_limit import extract_client_ip
+from app.organizations.models import Organization
 from app.organizations.permissions import Permission
 from app.organizations.schemas import (
     AcceptInviteRequest,
     CreateOrgRequest,
+    DeactivateOrgRequest,
     InviteMemberRequest,
     InvitePreviewResponse,
     InviteResponse,
     MemberResponse,
     OrganizationResponse,
+    OrgLifecycleStatusResponse,
+    RestoreOrgRequest,
     UpdateMemberRoleRequest,
     UpdateOrgRequest,
 )
@@ -32,22 +40,64 @@ from app.organizations.service import OrganizationService
 router = APIRouter(prefix="/organizations", tags=["organizations"])
 
 
+def _org_to_response(org: Organization, role: str | None) -> OrganizationResponse:
+    return OrganizationResponse(
+        id=org.id,
+        name=org.name,
+        slug=org.slug,
+        lifecycle_status=org.lifecycle_status,
+        lifecycle_generation=org.lifecycle_generation,
+        deactivation_requested_at=org.deactivation_requested_at,
+        deactivated_at=org.deactivated_at,
+        deactivation_reason=org.deactivation_reason,
+        created_at=org.created_at,
+        role=role,
+    )
+
+
+def _lifecycle_to_response(
+    org: Organization, *, active_running_jobs: int = 0, active_execution_leases: int = 0
+) -> OrgLifecycleStatusResponse:
+    return OrgLifecycleStatusResponse(
+        id=org.id,
+        name=org.name,
+        slug=org.slug,
+        lifecycle_status=org.lifecycle_status,
+        lifecycle_generation=org.lifecycle_generation,
+        deactivation_requested_at=org.deactivation_requested_at,
+        deactivated_at=org.deactivated_at,
+        deactivation_reason=org.deactivation_reason,
+        active_running_jobs=active_running_jobs,
+        active_execution_leases=active_execution_leases,
+        created_at=org.created_at,
+    )
+
+
 @router.get("", response_model=list[OrganizationResponse])
 async def list_my_organizations(
     auth: AuthContext = Depends(get_auth_context),
     db: AsyncSession = Depends(get_db),
 ) -> list[OrganizationResponse]:
     items = await OrganizationService.list_user_organizations(db, user_id=auth.user.id)
-    return [
-        OrganizationResponse(
-            id=org.id,
-            name=org.name,
-            slug=org.slug,
-            created_at=org.created_at,
-            role=role,
+    return [_org_to_response(org, role) for org, role in items]
+
+
+@router.get("/deactivated", response_model=list[OrgLifecycleStatusResponse])
+async def list_deactivated_organizations(
+    auth: AuthContext = Depends(get_auth_context),
+    db: AsyncSession = Depends(get_db),
+) -> list[OrgLifecycleStatusResponse]:
+    """List deactivating or deactivated organizations where the caller is an Admin."""
+    orgs = await OrganizationService.list_deactivated_admin_orgs(db, user_id=auth.user.id)
+    results: list[OrgLifecycleStatusResponse] = []
+    for org in orgs:
+        jobs, leases = await OrganizationService.count_active_barrier_work(
+            db, organization_id=org.id
         )
-        for org, role in items
-    ]
+        results.append(
+            _lifecycle_to_response(org, active_running_jobs=jobs, active_execution_leases=leases)
+        )
+    return results
 
 
 @router.post("", response_model=OrganizationResponse, status_code=status.HTTP_201_CREATED)
@@ -279,3 +329,84 @@ async def revoke_invite(
     )
     await db.commit()
     return MessageResponse(message="Invitation revoked.")
+
+
+@router.post("/current/deactivate", response_model=OrgLifecycleStatusResponse)
+async def deactivate_current_organization(
+    payload: DeactivateOrgRequest,
+    request: Request,
+    ctx: OrgContext = Depends(require_current_org_admin_for_lifecycle),
+    settings: Settings = Depends(get_settings),
+) -> OrgLifecycleStatusResponse:
+    client_ip = extract_client_ip(request, settings)
+    auth_rate_limiter.check(f"org-lifecycle:{client_ip}:{ctx.user.id}", settings=settings)
+
+    session_factory = request.app.state.db.session_factory
+    org = await OrganizationService.deactivate_organization(
+        session_factory,
+        org_id=ctx.organization.id,
+        actor=ctx.user,
+        confirm_name=payload.confirm_name,
+        confirm_slug=payload.confirm_slug,
+        current_password=payload.current_password,
+        reason=payload.reason,
+        drain_timeout_seconds=settings.org_deactivation_drain_timeout_seconds,
+    )
+    return _lifecycle_to_response(org, active_running_jobs=0, active_execution_leases=0)
+
+
+@router.get("/{org_id}/lifecycle", response_model=OrgLifecycleStatusResponse)
+async def get_organization_lifecycle(
+    ctx: OrgContext = Depends(require_org_admin_for_lifecycle),
+    db: AsyncSession = Depends(get_db),
+) -> OrgLifecycleStatusResponse:
+    org, jobs, leases = await OrganizationService.get_lifecycle_snapshot(
+        db, org_id=ctx.organization.id
+    )
+    return _lifecycle_to_response(org, active_running_jobs=jobs, active_execution_leases=leases)
+
+
+@router.post("/{org_id}/deactivate", response_model=OrgLifecycleStatusResponse)
+async def deactivate_organization_by_id(
+    payload: DeactivateOrgRequest,
+    request: Request,
+    ctx: OrgContext = Depends(require_org_admin_for_lifecycle),
+    settings: Settings = Depends(get_settings),
+) -> OrgLifecycleStatusResponse:
+    client_ip = extract_client_ip(request, settings)
+    auth_rate_limiter.check(f"org-lifecycle:{client_ip}:{ctx.user.id}", settings=settings)
+
+    session_factory = request.app.state.db.session_factory
+    org = await OrganizationService.deactivate_organization(
+        session_factory,
+        org_id=ctx.organization.id,
+        actor=ctx.user,
+        confirm_name=payload.confirm_name,
+        confirm_slug=payload.confirm_slug,
+        current_password=payload.current_password,
+        reason=payload.reason,
+        drain_timeout_seconds=settings.org_deactivation_drain_timeout_seconds,
+    )
+    return _lifecycle_to_response(org, active_running_jobs=0, active_execution_leases=0)
+
+
+@router.post("/{org_id}/restore", response_model=OrganizationResponse)
+async def restore_organization(
+    payload: RestoreOrgRequest,
+    request: Request,
+    ctx: OrgContext = Depends(require_org_admin_for_lifecycle),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> OrganizationResponse:
+    client_ip = extract_client_ip(request, settings)
+    auth_rate_limiter.check(f"org-lifecycle:{client_ip}:{ctx.user.id}", settings=settings)
+
+    org = await OrganizationService.restore_organization(
+        db,
+        org_id=ctx.organization.id,
+        actor=ctx.user,
+        session_id=ctx.session.id,
+        current_password=payload.current_password,
+    )
+    await db.commit()
+    return _org_to_response(org, ctx.membership.role)
