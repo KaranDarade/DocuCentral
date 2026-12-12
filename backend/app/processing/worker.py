@@ -14,7 +14,7 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings, compute_worker_heartbeat_interval, get_settings
 from app.core.database import (
     build_engine,
     build_session_factory,
@@ -22,6 +22,13 @@ from app.core.database import (
     set_tenant_context,
 )
 from app.core.logging import configure_logging
+from app.organizations.lifecycle import (
+    OrganizationDeactivatedError,
+    StaleOrgGenerationError,
+    extend_job_execution_leases,
+    verify_org_active_for_commit,
+    verify_org_active_or_draining_for_commit,
+)
 from app.processing.reaper import (
     DeleteObjectFn,
     reconcile_expired_upload_intents,
@@ -53,6 +60,7 @@ class ClaimedJob:
     attempts: int
     max_attempts: int
     fencing_token: int
+    org_lifecycle_generation: int = 1
 
 
 JobHandler = Callable[[ClaimedJob], Awaitable[None]]
@@ -72,6 +80,7 @@ class JobWorker:
         *,
         worker_id: str,
         lease_seconds: int = 120,
+        execution_lease_ttl_seconds: int = 180,
         poll_interval: float = 5.0,
         max_concurrent_jobs: int = 1,
         handlers: dict[str, JobHandler] | None = None,
@@ -81,6 +90,7 @@ class JobWorker:
         self.session_factory = session_factory
         self.worker_id = worker_id
         self.lease_seconds = lease_seconds
+        self.execution_lease_ttl_seconds = execution_lease_ttl_seconds
         self.poll_interval = poll_interval
         self.max_concurrent_jobs = max(1, max_concurrent_jobs)
         self.handlers: dict[str, JobHandler] = {
@@ -104,7 +114,7 @@ class JobWorker:
                         text(
                             "SELECT id, organization_id, document_id, document_ver, "
                             "job_type, idempotency_key, payload, attempts, "
-                            "max_attempts, fencing_token "
+                            "max_attempts, fencing_token, org_lifecycle_generation "
                             "FROM public.claim_next_jobs(:worker_id, :batch_size, :lease_secs)"
                         ),
                         {
@@ -130,13 +140,24 @@ class JobWorker:
                     attempts=int(r["attempts"]),
                     max_attempts=int(r["max_attempts"]),
                     fencing_token=int(r["fencing_token"]),
+                    org_lifecycle_generation=int(r["org_lifecycle_generation"]),
                 )
                 for r in rows
             ]
 
     async def extend_lease(self, job: ClaimedJob) -> bool:
-        """Extend lease under tenant RLS guarded by fencing_token."""
+        """Extend lease under tenant RLS guarded by fencing_token and org lifecycle."""
         async with self.session_factory() as session:
+            try:
+                await verify_org_active_for_commit(
+                    session,
+                    organization_id=job.organization_id,
+                    expected_generation=job.org_lifecycle_generation,
+                )
+            except (OrganizationDeactivatedError, StaleOrgGenerationError):
+                await session.rollback()
+                return False
+
             await set_tenant_context(session, job.organization_id)
             res = await session.execute(
                 text(
@@ -159,12 +180,26 @@ class JobWorker:
                     "token": job.fencing_token,
                 },
             )
+            extended = (res.rowcount or 0) == 1  # type: ignore[attr-defined]
+            if extended:
+                await extend_job_execution_leases(
+                    session,
+                    organization_id=job.organization_id,
+                    job_id=job.id,
+                    expected_generation=job.org_lifecycle_generation,
+                    ttl_seconds=self.execution_lease_ttl_seconds,
+                )
             await session.commit()
-            return (res.rowcount or 0) == 1  # type: ignore[attr-defined]
+            return extended
 
     async def complete_job(self, job: ClaimedJob) -> None:
         """Atomically mark job completed and update idempotency tombstone under RLS."""
         async with self.session_factory() as session:
+            await verify_org_active_or_draining_for_commit(
+                session,
+                organization_id=job.organization_id,
+                acquired_generation=job.org_lifecycle_generation,
+            )
             await set_tenant_context(session, job.organization_id)
             res = await session.execute(
                 text(
@@ -291,8 +326,37 @@ class JobWorker:
                 )
             await session.commit()
 
-    async def _heartbeat_loop(self, job: ClaimedJob, work_task: asyncio.Task[None]) -> None:
-        interval = max(5.0, self.lease_seconds / 3.0)
+    async def park_job_for_deactivation(self, job: ClaimedJob) -> None:
+        """Release a running job back to pending without burning attempts on org deactivation."""
+        async with self.session_factory() as session:
+            await set_tenant_context(session, job.organization_id)
+            await session.execute(
+                text(
+                    """
+                    UPDATE public.processing_jobs
+                    SET status = 'pending',
+                        locked_by = NULL,
+                        lease_expires_at = NULL,
+                        attempts = GREATEST(0, attempts - 1),
+                        updated_at = pg_catalog.now()
+                    WHERE id = :job_id
+                      AND locked_by = :worker_id
+                      AND fencing_token = :token
+                      AND status = 'running'
+                    """
+                ),
+                {
+                    "job_id": job.id,
+                    "worker_id": self.worker_id,
+                    "token": job.fencing_token,
+                },
+            )
+            await session.commit()
+
+    async def _heartbeat_loop(
+        self, job: ClaimedJob, work_task: asyncio.Task[None], cancel_state: dict[str, bool]
+    ) -> None:
+        interval = compute_worker_heartbeat_interval(self.lease_seconds)
         while True:
             await asyncio.sleep(interval)
             ok = await self.extend_lease(job)
@@ -302,6 +366,7 @@ class JobWorker:
                     job_id=job.id,
                     fencing_token=job.fencing_token,
                 )
+                cancel_state["lease_lost"] = True
                 work_task.cancel()
                 return
 
@@ -309,14 +374,35 @@ class JobWorker:
         """Execute a single claimed job with heartbeat and fencing protection."""
         work_task = asyncio.current_task()
         assert work_task is not None
-        hb = asyncio.create_task(self._heartbeat_loop(job, work_task))
+        cancel_state = {"lease_lost": False}
+        hb = asyncio.create_task(self._heartbeat_loop(job, work_task, cancel_state))
         handler = self.handlers.get(job.job_type)
         try:
             if handler is None:
                 raise NonRetryableJobError(f"No handler registered for job_type={job.job_type!r}")
             await handler(job)
             await self.complete_job(job)
-        except (asyncio.CancelledError, StaleLeaseError):
+        except asyncio.CancelledError:
+            if cancel_state["lease_lost"]:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self.park_job_for_deactivation(job))
+            raise
+        except OrganizationDeactivatedError:
+            logger.info(
+                "worker_job_parked_org_deactivating",
+                job_id=job.id,
+                organization_id=str(job.organization_id),
+            )
+            await self.park_job_for_deactivation(job)
+        except StaleOrgGenerationError as exc:
+            logger.warning(
+                "worker_job_rejected_stale_generation",
+                job_id=job.id,
+                organization_id=str(job.organization_id),
+                job_generation=job.org_lifecycle_generation,
+            )
+            await self.fail_job(job, error_msg=str(exc), retryable=False)
+        except StaleLeaseError:
             raise
         except NonRetryableJobError as exc:
             logger.error(
@@ -414,6 +500,7 @@ async def run_worker_forever(
         factory,
         worker_id=cfg.worker_id,
         lease_seconds=cfg.worker_lease_seconds,
+        execution_lease_ttl_seconds=cfg.org_execution_lease_ttl_seconds,
         poll_interval=cfg.worker_poll_interval_seconds,
         max_concurrent_jobs=cfg.worker_max_concurrent_jobs,
         handlers=handlers,
@@ -429,7 +516,12 @@ async def run_worker_forever(
         ai_provider = get_ai_provider(cfg)
         worker.register_handler(
             "parse_document",
-            lambda job: handle_parse_document(job, session_factory=factory, storage=storage),
+            lambda job: handle_parse_document(
+                job,
+                session_factory=factory,
+                storage=storage,
+                execution_lease_ttl_seconds=cfg.org_execution_lease_ttl_seconds,
+            ),
         )
         worker.register_handler(
             "classify_extract",
@@ -440,7 +532,10 @@ async def run_worker_forever(
         worker.register_handler(
             "index_document",
             lambda job: handle_index_document(
-                job, session_factory=factory, ai_provider=ai_provider
+                job,
+                session_factory=factory,
+                ai_provider=ai_provider,
+                execution_lease_ttl_seconds=cfg.org_execution_lease_ttl_seconds,
             ),
         )
         worker.register_handler(

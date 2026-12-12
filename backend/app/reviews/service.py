@@ -180,6 +180,7 @@ class ReviewService:
             action="review.claimed",
             resource_type="review_task",
             resource_id=str(task.id),
+            metadata={"document_id": str(task.document_id)},
         )
         await db.commit()
         return task

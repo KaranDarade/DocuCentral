@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from tests.conftest import DEFAULT_APP_URL, DEFAULT_WORKER_URL
+from tests.conftest import DEFAULT_ADMIN_URL, DEFAULT_APP_URL, DEFAULT_WORKER_URL
 
 
 def _to_asyncpg_dsn(sqlalchemy_url: str) -> str:
@@ -16,7 +16,7 @@ async def test_role_catalog_and_function_ownership(
     admin_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     async with admin_session_factory() as db:
-        # 1. Zero direct or transitive membership paths to queue_definer or migrator
+        # 1. Zero direct or transitive membership paths to queue_definer, migrator, or superuser
         paths = (
             await db.execute(
                 text(
@@ -32,8 +32,17 @@ async def test_role_catalog_and_function_ownership(
                     FROM role_tree rt
                     JOIN pg_catalog.pg_roles src ON src.oid = rt.member
                     JOIN pg_catalog.pg_roles dst ON dst.oid = rt.roleid
-                    WHERE src.rolname IN ('docucentral_app', 'docucentral_worker')
-                      AND dst.rolname IN ('docucentral_queue_definer', 'docucentral_migrator')
+                    WHERE src.rolname IN (
+                        'docucentral_app', 'docucentral_worker', 'docucentral_queue_definer'
+                    )
+                      AND (
+                        dst.rolname IN (
+                            'docucentral_queue_definer', 'docucentral_migrator', 'postgres'
+                        )
+                        OR dst.rolsuper = true
+                        OR dst.rolcreaterole = true
+                        OR dst.rolcreatedb = true
+                      )
                     """
                 )
             )
@@ -121,7 +130,8 @@ async def test_role_catalog_and_function_ownership(
                         'document_chunks', 'document_pages', 'document_types',
                         'document_versions', 'documents', 'eval_datasets', 'eval_examples',
                         'eval_runs', 'extracted_fields', 'job_idempotency_keys',
-                        'notification_preferences', 'notifications', 'organization_invites',
+                        'notification_preferences', 'notifications',
+                        'organization_execution_leases', 'organization_invites',
                         'processing_jobs', 'review_decisions', 'review_tasks',
                         'upload_intents', 'validation_results', 'webhook_deliveries',
                         'workflow_executions', 'workflow_rules'
@@ -133,7 +143,7 @@ async def test_role_catalog_and_function_ownership(
             .mappings()
             .all()
         )
-        assert len(forced) == 25
+        assert len(forced) == 26
         for tbl in forced:
             assert tbl["relrowsecurity"] is True
             assert tbl["relforcerowsecurity"] is True
@@ -142,9 +152,12 @@ async def test_role_catalog_and_function_ownership(
 async def test_runtime_role_escalation_rejected_with_42501() -> None:
     app_conn = await asyncpg.connect(_to_asyncpg_dsn(DEFAULT_APP_URL))
     worker_conn = await asyncpg.connect(_to_asyncpg_dsn(DEFAULT_WORKER_URL))
+    admin_conn = await asyncpg.connect(_to_asyncpg_dsn(DEFAULT_ADMIN_URL))
     try:
         for stmt in (
             "SET ROLE docucentral_queue_definer",
+            "SET ROLE docucentral_migrator",
+            "SET ROLE postgres",
             "ALTER ROLE docucentral_app BYPASSRLS",
             "ALTER FUNCTION public.claim_next_jobs(TEXT, INT, INT) OWNER TO docucentral_app",
             "CREATE TABLE public.evil_app (x int)",
@@ -163,6 +176,8 @@ async def test_runtime_role_escalation_rejected_with_42501() -> None:
 
         for stmt in (
             "SET ROLE docucentral_queue_definer",
+            "SET ROLE docucentral_migrator",
+            "SET ROLE postgres",
             "GRANT docucentral_queue_definer TO docucentral_worker",
             "ALTER ROLE docucentral_worker BYPASSRLS",
             "CREATE OR REPLACE FUNCTION public.reap_expired_jobs() "
@@ -171,10 +186,34 @@ async def test_runtime_role_escalation_rejected_with_42501() -> None:
             "OWNER TO docucentral_worker",
             "SELECT count(*) FROM public.users",
             "SELECT * FROM public.resolve_organization_invite('deadbeef')",
+            "UPDATE public.organizations SET lifecycle_status = 'deactivated'",
         ):
             with pytest.raises(asyncpg.InsufficientPrivilegeError) as exc_info:
                 await worker_conn.execute(stmt)
             assert exc_info.value.sqlstate == "42501"
+
+        # PostgreSQL SET ROLE authorizes against session_user, so verify queue_definer's
+        # non-membership in privileged roles via pg_has_role and current_user checks.
+        for privileged in ("docucentral_migrator", "postgres"):
+            assert (
+                await admin_conn.fetchval(
+                    "SELECT pg_catalog.pg_has_role('docucentral_queue_definer', $1, 'MEMBER')",
+                    privileged,
+                )
+            ) is False
+
+        for stmt in (
+            "ALTER ROLE docucentral_queue_definer SUPERUSER",
+            "CREATE TABLE public.evil_definer (x int)",
+            "UPDATE public.organizations SET lifecycle_status = 'deactivated'",
+            "DELETE FROM public.audit_events",
+        ):
+            async with admin_conn.transaction():
+                await admin_conn.execute("SET LOCAL ROLE docucentral_queue_definer")
+                with pytest.raises(asyncpg.InsufficientPrivilegeError) as exc_info:
+                    await admin_conn.execute(stmt)
+                assert exc_info.value.sqlstate == "42501"
     finally:
         await app_conn.close()
         await worker_conn.close()
+        await admin_conn.close()

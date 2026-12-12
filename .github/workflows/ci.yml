@@ -202,20 +202,26 @@ jobs:
         env:
           BACKEND_INTERNAL_URL: http://127.0.0.1:8100
           PLAYWRIGHT_BASE_URL: http://127.0.0.1:3100
+          APP_ENV: test
+          SECRET_KEY: ci-e2e-secret-key-at-least-thirty-two-chars-long
+          DATABASE_URL: postgresql+asyncpg://docucentral_app:app_pw@127.0.0.1:5432/docucentral_e2e
+          WORKER_DATABASE_URL: postgresql+asyncpg://docucentral_worker:wrk_pw@127.0.0.1:5432/docucentral_e2e
+          EMAIL_PROVIDER: console
+          DEV_OUTBOX_PROXY_SECRET: ci-e2e-dev-outbox-proxy-secret-only
+          DEV_OUTBOX_TRUSTED_CIDRS: "[]"
+          AI_PROVIDER: deterministic
+          EMBEDDING_PROVIDER: deterministic
+          WORKER_POLL_INTERVAL_SECONDS: "0.5"
+          WORKER_MAX_CONCURRENT_JOBS: "2"
+          CORS_ORIGINS: '["http://127.0.0.1:3100"]'
+          FRONTEND_URL: http://127.0.0.1:3100
         run: |
           pnpm install --frozen-lockfile
           pnpm exec playwright install chromium --with-deps
           pnpm build
+          test -n "${DEV_OUTBOX_PROXY_SECRET:-}"
           STORAGE_TMP="$(mktemp -d)"
-          SECRET_KEY="ci-e2e-secret-key-at-least-thirty-two-chars-long" \
-          DATABASE_URL="postgresql+asyncpg://docucentral_app:app_pw@127.0.0.1:5432/docucentral_e2e" \
-          WORKER_DATABASE_URL="postgresql+asyncpg://docucentral_worker:wrk_pw@127.0.0.1:5432/docucentral_e2e" \
           LOCAL_STORAGE_DIR="$STORAGE_TMP" \
-          AI_PROVIDER="deterministic" \
-          WORKER_POLL_INTERVAL_SECONDS="0.5" \
-          WORKER_MAX_CONCURRENT_JOBS="2" \
-          CORS_ORIGINS='["http://127.0.0.1:3100"]' \
-          FRONTEND_URL="http://127.0.0.1:3100" \
           bash -euo pipefail -c '
             (cd ../backend && exec .venv/bin/uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8100) &
             API_PID=$!
@@ -233,5 +239,11 @@ jobs:
             done
             curl -sf http://127.0.0.1:8100/health/ready >/dev/null
             curl -sf http://127.0.0.1:3100/login >/dev/null
+            DIRECT_STATUS="$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8100/api/v1/dev/outbox)"
+            echo "Outbox diagnostic: direct backend without proxy key -> HTTP $DIRECT_STATUS"
+            test "$DIRECT_STATUS" = "403"
+            PROXY_STATUS="$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3100/api/v1/dev/outbox)"
+            echo "Outbox diagnostic: Next.js proxy -> HTTP $PROXY_STATUS"
+            test "$PROXY_STATUS" = "200"
             pnpm exec playwright test
           '

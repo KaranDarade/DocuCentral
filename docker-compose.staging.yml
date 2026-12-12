@@ -45,6 +45,8 @@ services:
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:?Set EMAIL_PROVIDER (smtp or console) for staging}
       AI_PROVIDER: ${AI_PROVIDER:?Set AI_PROVIDER (gemini, openai, ollama, or deterministic) for staging}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:?Set EMBEDDING_PROVIDER (gemini, openai, ollama, or deterministic) for staging}
+      DEV_OUTBOX_PROXY_SECRET: ""
+      DEV_OUTBOX_TRUSTED_CIDRS: ""
     networks:
       - default
       - edge_proxy
@@ -75,6 +77,8 @@ services:
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:?Set EMAIL_PROVIDER (smtp or console) for staging}
       AI_PROVIDER: ${AI_PROVIDER:?Set AI_PROVIDER (gemini, openai, ollama, or deterministic) for staging}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:?Set EMBEDDING_PROVIDER (gemini, openai, ollama, or deterministic) for staging}
+      DEV_OUTBOX_PROXY_SECRET: ""
+      DEV_OUTBOX_TRUSTED_CIDRS: ""
       WORKER_MAX_CONCURRENT_JOBS: ${WORKER_MAX_CONCURRENT_JOBS:-4}
     deploy:
       resources:
@@ -92,6 +96,7 @@ services:
       - "3000"
     environment:
       BACKEND_INTERNAL_URL: http://backend:8000
+      DEV_OUTBOX_PROXY_SECRET: ""
     networks:
       - default
       - edge_proxy

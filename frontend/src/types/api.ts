@@ -29,8 +29,27 @@ export interface OrganizationResponse {
   id: string;
   name: string;
   slug: string;
+  lifecycle_status?: string;
+  lifecycle_generation?: number;
+  deactivation_requested_at?: string | null;
+  deactivated_at?: string | null;
+  deactivation_reason?: string | null;
   created_at: string;
   role: OrgRole | null;
+}
+
+export interface OrgLifecycleStatusResponse {
+  id: string;
+  name: string;
+  slug: string;
+  lifecycle_status: string;
+  lifecycle_generation: number;
+  deactivation_requested_at: string | null;
+  deactivated_at: string | null;
+  deactivation_reason: string | null;
+  active_running_jobs: number;
+  active_execution_leases: number;
+  created_at: string;
 }
 
 export interface MemberResponse {
@@ -66,11 +85,25 @@ export interface AuditEventResponse {
   id: string;
   organization_id: string;
   actor_user_id: string | null;
+  actor_name: string;
+  actor_email?: string | null;
   action: string;
+  summary: string;
   resource_type: string;
   resource_id: string | null;
+  document_id?: string | null;
+  document_filename?: string | null;
+  document_is_archived?: boolean;
   metadata_json: Record<string, unknown>;
   created_at: string;
+}
+
+export interface AuditEventListResponse {
+  items: AuditEventResponse[];
+  total: number;
+  limit: number;
+  offset: number;
+  visibility_scope?: string | null;
 }
 
 export interface DocumentVersionResponse {
@@ -360,4 +393,29 @@ export interface ApiErrorPayload {
     message: string;
     request_id?: string | null;
   };
+}
+
+export interface DevOutboxSummary {
+  id: string;
+  kind: string;
+  to: string;
+  subject: string;
+  action_url: string;
+  created_at: string;
+}
+
+export interface DevOutboxMessage extends DevOutboxSummary {
+  body: string;
+  html_body: string | null;
+}
+
+export interface DevOutboxListResponse {
+  items: DevOutboxSummary[];
+  total: number;
+  max_capacity: number;
+}
+
+export interface DevOutboxClearResponse {
+  cleared: number;
+  message: string;
 }

@@ -44,16 +44,37 @@ class OrganizationRepository:
 
     @staticmethod
     async def list_user_orgs(
-        session: AsyncSession, user_id: UUID
+        session: AsyncSession, user_id: UUID, *, include_inactive: bool = False
     ) -> list[tuple[Organization, str]]:
         stmt = (
             select(Organization, OrganizationMember.role)
             .join(OrganizationMember, OrganizationMember.organization_id == Organization.id)
             .where(OrganizationMember.user_id == user_id)
-            .order_by(Organization.created_at.asc())
         )
+        if not include_inactive:
+            stmt = stmt.where(
+                Organization.lifecycle_status == "active",
+                Organization.deactivated_at.is_(None),
+            )
+        stmt = stmt.order_by(Organization.created_at.asc())
         rows = (await session.execute(stmt)).all()
         return [(r[0], r[1]) for r in rows]
+
+    @staticmethod
+    async def list_deactivated_admin_orgs(
+        session: AsyncSession, user_id: UUID
+    ) -> list[Organization]:
+        stmt = (
+            select(Organization)
+            .join(OrganizationMember, OrganizationMember.organization_id == Organization.id)
+            .where(
+                OrganizationMember.user_id == user_id,
+                OrganizationMember.role == "admin",
+                Organization.lifecycle_status.in_(["deactivating", "deactivated"]),
+            )
+            .order_by(Organization.deactivation_requested_at.desc().nullslast())
+        )
+        return list((await session.execute(stmt)).scalars().all())
 
     @staticmethod
     async def list_members(

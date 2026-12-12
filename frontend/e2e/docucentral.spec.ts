@@ -1,5 +1,37 @@
+import http from "node:http";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
+
+function rawHttpGet(
+  urlStr: string,
+  reqPath: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; body: string }> {
+  const parsed = new URL(urlStr);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80)),
+        path: reqPath,
+        method: "GET",
+        headers,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          body += chunk;
+        });
+        res.on("end", () => {
+          resolve({ status: res.statusCode ?? 0, body });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 test("full enterprise document lifecycle through browser UI", async ({
   context,
@@ -129,7 +161,7 @@ test("full enterprise document lifecycle through browser UI", async ({
 
   await page.getByRole("link", { name: /^settings$/i }).click();
   await expect(page).toHaveURL(/\/settings/, { timeout: 20_000 });
-  await page.getByLabel("Slug").fill("service_order");
+  await page.getByLabel("Slug", { exact: true }).fill("service_order");
   await page.getByLabel("Display Name").fill("Service Order");
   await page.getByRole("button", { name: /create document type/i }).click();
   await expect(page.getByText(/service_order/i)).toBeVisible();
@@ -140,7 +172,9 @@ test("full enterprise document lifecycle through browser UI", async ({
 
   await page.getByRole("link", { name: /audit log/i }).click();
   await expect(page).toHaveURL(/\/audit/);
-  await expect(page.getByText(/document\.uploaded/i)).toBeVisible();
+  await expect(
+    page.locator("span", { hasText: /^document\.uploaded$/i }).first(),
+  ).toBeVisible();
 
   // 10. Verify inline Blob preview, authenticated download filename, & multi-tab org isolation
   await page.getByRole("link", { name: /^documents$/i }).click();
@@ -432,4 +466,243 @@ test("PR #1 stabilization: full UI flows, mobile 375x812 visuals, Option A invit
   await expect(page).toHaveURL(/\/overview/, { timeout: 10_000 });
   expect(Date.now() - loginStart).toBeGreaterThanOrEqual(1700);
   await expect(page.locator("aside").getByTestId("docucentral-logo-mark")).toBeVisible();
+});
+
+test("PR #2 Stage 2 detailed audit log and personal activity RBAC", async ({
+  browser,
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const ts = Date.now();
+  const adminEmail = `audit-admin-${ts}@acme.com`;
+  const shotDir = process.env.E2E_SCREENSHOT_DIR;
+  async function saveShot(name: string) {
+    if (!shotDir) return;
+    await page.screenshot({ path: path.join(shotDir, name), fullPage: false });
+  }
+
+  // 1. Register Admin & create org + upload + archive document
+  await page.goto("/register");
+  await page.getByLabel(/full name/i).fill("Audit Admin E2E");
+  await page.getByLabel(/work email/i).fill(adminEmail);
+  await page.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await page.getByRole("button", { name: /create account/i }).click();
+  await expect(page).toHaveURL(/\/overview/);
+  await page.getByLabel("Organization name").fill("Audit Stage2 E2E Org");
+  await page.getByRole("button", { name: /create organization/i }).click();
+  await expect(page.getByLabel("Active Organization")).toContainText(
+    "Audit Stage2 E2E Org",
+  );
+
+  await page.getByRole("link", { name: /^documents$/i }).click();
+  await page.locator("#doc-file").setInputFiles({
+    name: "stage2_audit_doc.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("Vendor: Audit Corp\nTotal: $420.00", "utf-8"),
+  });
+  await page.getByRole("button", { name: /upload document/i }).click();
+  await expect(
+    page.getByRole("link", { name: "stage2_audit_doc.txt" }),
+  ).toBeVisible();
+
+  await page.getByRole("link", { name: "stage2_audit_doc.txt" }).click();
+  await page.getByRole("button", { name: /^archive$/i }).click();
+  await page.getByRole("button", { name: /^confirm archive$/i }).click();
+  await expect(page).toHaveURL(/\/documents$/);
+
+  // 2. Open Detailed Audit Log: check actor snapshot, filename, Archived badge, search, details expansion
+  await page.getByRole("link", { name: /audit log/i }).click();
+  await expect(page).toHaveURL(/\/audit/);
+  await expect(page.getByText("Organization Audit Events")).toBeVisible();
+  await expect(
+    page.getByText(/Archived "stage2_audit_doc.txt" \(soft delete/i),
+  ).toBeVisible();
+  await expect(page.getByText("Archived", { exact: true }).first()).toBeVisible();
+  await expect(page.getByText("Audit Admin E2E").first()).toBeVisible();
+  await expect(page.getByText(`(${adminEmail})`).first()).toBeVisible();
+
+  await page.getByRole("button", { name: /^details$/i }).first().click();
+  await expect(page.getByText("Sanitized Metadata", { exact: true })).toBeVisible();
+  await saveShot("10_audit_log_desktop.png");
+
+  await page.getByLabel("Search events").fill("stage2_audit_doc.txt");
+  await expect(
+    page.getByText(/Uploaded "stage2_audit_doc.txt"/i),
+  ).toBeVisible();
+
+  // Check mobile responsive /audit viewport
+  await page.setViewportSize({ width: 375, height: 812 });
+  const auditOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(auditOverflow).toBeLessThanOrEqual(2);
+  await saveShot("11_audit_log_mobile.png");
+
+  // 3. Open Personal Activity page as Admin
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.getByLabel("Search events").fill("");
+  await page.getByRole("link", { name: /^activity$/i }).click();
+  await expect(page).toHaveURL(/\/activity/);
+  await expect(page.getByText("Admin Visibility (Organization-Wide)")).toBeVisible();
+  await expect(page.getByText("Role: admin")).toBeVisible();
+  await saveShot("12_activity_admin_desktop.png");
+
+  // 4. Register Viewer in isolated browser context, Admin adds them via Team, verify /activity & /audit
+  const viewerEmail = `audit-viewer-${ts}@acme.com`;
+  const viewerCtx = await browser.newContext();
+  const viewerPage = await viewerCtx.newPage();
+  await viewerPage.goto("/register");
+  await viewerPage.getByLabel(/full name/i).fill("Viewer Stage2");
+  await viewerPage.getByLabel(/work email/i).fill(viewerEmail);
+  await viewerPage.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await viewerPage.getByRole("button", { name: /create account/i }).click();
+  await expect(viewerPage).toHaveURL(/\/overview/);
+
+  await page.getByRole("link", { name: /^team$/i }).click();
+  await expect(page).toHaveURL(/\/team/);
+  await page.locator("#invite-email").fill(viewerEmail);
+  await page.locator("#invite-role").selectOption("viewer");
+  await page.getByRole("button", { name: /add member/i }).click();
+  await expect(page.getByText(viewerEmail)).toBeVisible();
+
+  // Reload Viewer so activeOrgId picks up membership, then verify /activity & /audit restriction
+  await viewerPage.reload();
+  await expect(viewerPage.getByLabel("Active Organization")).toContainText(
+    "Audit Stage2 E2E Org",
+  );
+  await viewerPage.getByRole("link", { name: /^activity$/i }).click();
+  await expect(viewerPage).toHaveURL(/\/activity/);
+  await expect(
+    viewerPage.getByText("Viewer Visibility (Own Activity Only)"),
+  ).toBeVisible();
+  await expect(viewerPage.getByText("stage2_audit_doc.txt")).toHaveCount(0);
+
+  // Direct navigation to /audit displays Admin-only restriction with Personal Activity link
+  await viewerPage.goto("/audit");
+  await expect(
+    viewerPage.getByText(/restricted to organization administrators/i),
+  ).toBeVisible();
+  await viewerCtx.close();
+
+  // 5. Stage 3 Organization Deactivation & Self-Service Restoration via Settings Danger Zone
+  await page.getByRole("link", { name: /^settings$/i }).click();
+  await expect(page).toHaveURL(/\/settings/);
+  const orgSlug = await page
+    .getByLabel("Organization Slug", { exact: true })
+    .inputValue();
+  expect(orgSlug).toBeTruthy();
+
+  await page.getByLabel("Confirm Organization Name").fill("Audit Stage2 E2E Org");
+  await page.getByLabel("Confirm Organization Slug").fill(orgSlug);
+  await page.getByLabel("Administrator Password").fill("StrongPassword123!");
+  await page.getByLabel("Reason (optional)").fill("E2E Stage 3 test");
+  await page.getByRole("button", { name: /deactivate organization/i }).click();
+  await expect(page.getByText(/has been deactivated\./i)).toBeVisible();
+  await expect(
+    page.getByText("Deactivated & Draining Organizations"),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: /restore organization/i }).click();
+  await page
+    .getByLabel(new RegExp(`Confirm Password to Restore.*${orgSlug}`, "i"))
+    .fill("StrongPassword123!");
+  await page.getByRole("button", { name: /confirm restore/i }).click();
+  await expect(page.getByText(/restored and active\./i)).toBeVisible();
+  await expect(page.getByLabel("Active Organization")).toContainText(
+    "Audit Stage2 E2E Org",
+  );
+});
+
+test("PR #2 Stage 4 development email outbox viewer signed-out password-reset flow", async ({
+  page,
+}) => {
+  const email = `e2e-outbox-${Date.now()}@acme.com`;
+  await page.goto("/register");
+  await page.getByLabel(/full name/i).fill("Outbox E2E User");
+  await page.getByLabel(/work email/i).fill(email);
+  await page.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await page.getByRole("button", { name: /create account/i }).click();
+  await expect(page).toHaveURL(/\/overview/, { timeout: 20_000 });
+
+  await page.getByRole("button", { name: /sign out/i }).click();
+  await expect(page).toHaveURL(/\/login/, { timeout: 20_000 });
+
+  await page.goto("/forgot-password");
+  await page.getByLabel(/email/i).fill(email);
+  await page.getByRole("button", { name: /send reset link/i }).click();
+  await expect(page.getByText(/reset link/i).first()).toBeVisible();
+
+  await page.goto("/dev/outbox");
+  await expect(
+    page.getByText("Development Only · Memory-Only"),
+  ).toBeVisible();
+  await expect(page.getByText(`To: ${email}`).first()).toBeVisible();
+  await expect(page.getByTitle("Email HTML preview")).toHaveAttribute(
+    "sandbox",
+    "",
+  );
+
+  // Verify Refresh + Plain Text + HTML toggle
+  await page.getByRole("button", { name: /^refresh$/i }).click();
+  await expect(page.getByText(`To: ${email}`).first()).toBeVisible();
+  await page.getByRole("button", { name: /plain text/i }).click();
+  await expect(page.locator("pre")).toContainText("/reset-password?token=");
+  await page.getByRole("button", { name: /html preview/i }).click();
+  await expect(page.getByTitle("Email HTML preview")).toBeVisible();
+
+  // Live security boundary checks over real HTTP against Next.js proxy & FastAPI
+  const webBase = process.env.PLAYWRIGHT_BASE_URL || "http://127.0.0.1:3100";
+  const apiBase = process.env.BACKEND_INTERNAL_URL || "http://127.0.0.1:8100";
+  const webHost = new URL(webBase).host;
+
+  // 1. Direct backend rejects missing or spoofed X-Dev-Outbox-Key & remote Origin
+  const directMissing = await rawHttpGet(apiBase, "/api/v1/dev/outbox");
+  expect(directMissing.status).toBe(403);
+  const directSpoof = await rawHttpGet(apiBase, "/api/v1/dev/outbox", {
+    "X-Dev-Outbox-Key": "browser-spoofed-secret",
+  });
+  expect(directSpoof.status).toBe(403);
+  const directOrigin = await rawHttpGet(apiBase, "/api/v1/dev/outbox", {
+    Origin: "https://evil.example.com",
+  });
+  expect(directOrigin.status).toBe(403);
+
+  // 2. Next.js proxy rejects remote/malformed Host, X-Forwarded-Host, and remote Origin
+  const badHeaderSets: Array<Record<string, string>> = [
+    { Host: "evil.example.com" },
+    { Host: "localhost:3000, evil.com" },
+    { Host: "[::1]evil" },
+    { Host: webHost, "X-Forwarded-Host": "attacker.example.com" },
+    { Host: webHost, Origin: "https://evil.example.com" },
+  ];
+  for (const badHeaders of badHeaderSets) {
+    const res = await rawHttpGet(webBase, "/api/v1/dev/outbox", badHeaders);
+    expect(res.status).toBe(403);
+    expect(res.body).not.toContain(email);
+  }
+
+  // 3. Path smuggling attempts cannot bypass Host/proxy checks or reach the outbox
+  for (const smuggledPath of [
+    "//api/v1/dev/outbox",
+    "/api/v1/health/%2e%2e/dev/outbox",
+    "/api/v1/dev%2foutbox",
+  ]) {
+    const res = await rawHttpGet(webBase, smuggledPath, {
+      Host: "evil.example.com",
+    });
+    expect([308, 400, 403, 404]).toContain(res.status);
+    expect(res.body).not.toContain(email);
+  }
+
+  // 4. Proxy strips browser-supplied X-Dev-Outbox-Key and overwrites with server secret
+  const proxySpoof = await rawHttpGet(webBase, "/api/v1/dev/outbox", {
+    Host: webHost,
+    "X-Dev-Outbox-Key": "browser-spoofed-secret",
+  });
+  expect(proxySpoof.status).toBe(200);
+  expect(proxySpoof.body).toContain(email);
+
+  // 5. Clear Outbox resets state cleanly
+  await page.getByRole("button", { name: /clear outbox/i }).click();
+  await expect(page.getByText(/no captured emails in memory yet/i)).toBeVisible();
 });

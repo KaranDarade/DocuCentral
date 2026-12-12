@@ -72,6 +72,40 @@ async def set_tenant_context(session: AsyncSession, org_id: UUID) -> None:
     )
 
 
+async def acquire_org_lifecycle_shared_lock(session: AsyncSession, org_id: UUID) -> None:
+    """Acquire shared transaction-scoped advisory lock for org lifecycle reads/leases."""
+    await session.execute(
+        text(
+            "SELECT pg_catalog.pg_advisory_xact_lock_shared("
+            "pg_catalog.hashtextextended('org_lifecycle:' || CAST(:org_id AS TEXT), 0))"
+        ),
+        {"org_id": str(org_id)},
+    )
+
+
+async def try_acquire_org_lifecycle_shared_lock(session: AsyncSession, org_id: UUID) -> bool:
+    """Try acquiring shared transaction-scoped advisory lock without blocking."""
+    res = await session.execute(
+        text(
+            "SELECT pg_catalog.pg_try_advisory_xact_lock_shared("
+            "pg_catalog.hashtextextended('org_lifecycle:' || CAST(:org_id AS TEXT), 0))"
+        ),
+        {"org_id": str(org_id)},
+    )
+    return bool(res.scalar_one())
+
+
+async def acquire_org_lifecycle_exclusive_lock(session: AsyncSession, org_id: UUID) -> None:
+    """Acquire exclusive transaction-scoped advisory lock for org deactivation/restoration."""
+    await session.execute(
+        text(
+            "SELECT pg_catalog.pg_advisory_xact_lock("
+            "pg_catalog.hashtextextended('org_lifecycle:' || CAST(:org_id AS TEXT), 0))"
+        ),
+        {"org_id": str(org_id)},
+    )
+
+
 class DatabaseManager:
     """Holds the primary app engine and session factory."""
 
