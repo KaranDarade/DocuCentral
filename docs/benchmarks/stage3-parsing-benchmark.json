@@ -1,0 +1,62 @@
+{
+  "host_ram_total_gb": 7.91,
+  "baseline_rss_mb": 77.41,
+  "peak_rss_mb": 158.94,
+  "within_2500mb_budget": true,
+  "cases": [
+    {
+      "case": "text_plain_40kb",
+      "size_bytes": 38400,
+      "pages": 10,
+      "ocr_pages": 0,
+      "total_chars": 38390,
+      "elapsed_ms": 0.17,
+      "rss_mb": 80.17
+    },
+    {
+      "case": "docx_40_paragraphs",
+      "size_bytes": 36810,
+      "pages": 1,
+      "ocr_pages": 0,
+      "total_chars": 3056,
+      "elapsed_ms": 24.1,
+      "rss_mb": 84.82
+    },
+    {
+      "case": "xlsx_250_rows",
+      "size_bytes": 10755,
+      "pages": 1,
+      "ocr_pages": 0,
+      "total_chars": 12702,
+      "elapsed_ms": 39.29,
+      "rss_mb": 81.35
+    },
+    {
+      "case": "pptx_8_slides",
+      "size_bytes": 34196,
+      "pages": 8,
+      "ocr_pages": 0,
+      "total_chars": 192,
+      "elapsed_ms": 10.68,
+      "rss_mb": 81.9
+    },
+    {
+      "case": "blank_vector_pdf_10p",
+      "size_bytes": 1523,
+      "pages": 10,
+      "ocr_pages": 0,
+      "total_chars": 0,
+      "elapsed_ms": 15861.28,
+      "rss_mb": 158.94
+    },
+    {
+      "case": "scanned_image_pdf_3p_ocr",
+      "size_bytes": 105370,
+      "pages": 3,
+      "ocr_pages": 3,
+      "total_chars": 279,
+      "elapsed_ms": 17854.21,
+      "rss_mb": 155.3
+    }
+  ]
+}
