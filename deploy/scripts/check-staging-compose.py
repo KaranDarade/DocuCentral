@@ -149,11 +149,22 @@ def main() -> int:
         if str(svc_env.get("WEBHOOK_ALLOW_PRIVATE_IPS")).lower() != "false":
             print(f"FAIL: {svc_name} WEBHOOK_ALLOW_PRIVATE_IPS is not false", file=sys.stderr)
             return 1
+        if svc_env.get("DEV_OUTBOX_PROXY_SECRET", "") != "":
+            print(f"FAIL: {svc_name} DEV_OUTBOX_PROXY_SECRET must be empty in staging", file=sys.stderr)
+            return 1
+        if svc_env.get("DEV_OUTBOX_TRUSTED_CIDRS", "") != "":
+            print(f"FAIL: {svc_name} DEV_OUTBOX_TRUSTED_CIDRS must be empty in staging", file=sys.stderr)
+            return 1
 
     frontend_env: dict[str, str] = dict(services["frontend"].get("environment") or {})  # type: ignore[arg-type]
-    if set(frontend_env.keys()) != {"BACKEND_INTERNAL_URL"}:
+    if (
+        "BACKEND_INTERNAL_URL" not in frontend_env
+        or not set(frontend_env.keys()).issubset({"BACKEND_INTERNAL_URL", "DEV_OUTBOX_PROXY_SECRET"})
+        or frontend_env.get("DEV_OUTBOX_PROXY_SECRET", "") != ""
+    ):
         print(
-            f"FAIL: frontend environment must contain only BACKEND_INTERNAL_URL, got: {sorted(frontend_env)}",
+            "FAIL: frontend environment must contain BACKEND_INTERNAL_URL and at most an empty "
+            f"DEV_OUTBOX_PROXY_SECRET, got: {sorted(frontend_env)}",
             file=sys.stderr,
         )
         return 1
