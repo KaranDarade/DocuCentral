@@ -9,6 +9,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.audit.router import router as audit_router
+from app.auth.dev_outbox import is_dev_outbox_enabled
+from app.auth.dev_outbox import router as dev_outbox_router
 from app.auth.router import router as auth_router
 from app.core.config import Settings, get_settings
 from app.core.database import DatabaseManager
@@ -98,6 +100,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api_v1.include_router(notifications_router)
     api_v1.include_router(eval_router)
     api_v1.include_router(processing_router)
+    if is_dev_outbox_enabled(cfg):
+        api_v1.include_router(dev_outbox_router)
     app.include_router(api_v1)
 
     return app

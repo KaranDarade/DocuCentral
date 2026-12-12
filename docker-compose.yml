@@ -10,7 +10,7 @@ services:
       WORKER_DB_PASSWORD: ${WORKER_DB_PASSWORD:-dev_worker_pw}
       MIGRATOR_DB_PASSWORD: ${MIGRATOR_DB_PASSWORD:-dev_migrator_pw}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql
       - ./docker/init-roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
@@ -42,6 +42,8 @@ services:
       MIGRATOR_DATABASE_URL: postgresql+asyncpg://docucentral_migrator:${MIGRATOR_DB_PASSWORD:-dev_migrator_pw}@db:5432/${POSTGRES_DB:-docucentral}
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-true}
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
+      DEV_OUTBOX_PROXY_SECRET: ${DEV_OUTBOX_PROXY_SECRET:-dev-local-outbox-proxy-secret-change-me}
+      DEV_OUTBOX_TRUSTED_CIDRS: ${DEV_OUTBOX_TRUSTED_CIDRS:-["172.16.0.0/12","10.0.0.0/8","192.168.0.0/16"]}
       STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       LOCAL_STORAGE_DIR: /app/data/storage
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
@@ -73,7 +75,7 @@ services:
     volumes:
       - docucentral_storage:/app/data/storage
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     command: >
       sh -c "alembic upgrade head && uvicorn app.main:create_app --factory --host 0.0.0.0 --port 8000"
     healthcheck:
@@ -150,8 +152,9 @@ services:
         condition: service_healthy
     environment:
       BACKEND_INTERNAL_URL: ${BACKEND_INTERNAL_URL:-http://backend:8000}
+      DEV_OUTBOX_PROXY_SECRET: ${DEV_OUTBOX_PROXY_SECRET:-dev-local-outbox-proxy-secret-change-me}
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     deploy:
       resources:
         limits:

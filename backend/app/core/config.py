@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     # their proxy CIDR/IP (e.g. ["172.30.0.2/32"]) so non-proxy containers cannot spoof headers.
     trust_proxy_headers: bool = False
     trusted_proxy_cidrs: list[str] = Field(default_factory=lambda: ["127.0.0.0/8", "::1/128"])
+    dev_outbox_proxy_secret: str | None = None
+    dev_outbox_trusted_cidrs: list[str] = Field(default_factory=list)
 
     # D5: Password reset & Email
     email_provider: str = "console"
@@ -201,6 +203,14 @@ class Settings(BaseSettings):
         if not self.trust_proxy_headers:
             raise ValueError(
                 "TRUST_PROXY_HEADERS must be true in production/staging behind reverse proxy."
+            )
+        if self.dev_outbox_proxy_secret is not None and self.dev_outbox_proxy_secret.strip():
+            raise ValueError(
+                "DEV_OUTBOX_PROXY_SECRET must not be configured in production/staging."
+            )
+        if self.dev_outbox_trusted_cidrs:
+            raise ValueError(
+                "DEV_OUTBOX_TRUSTED_CIDRS must not be configured in production/staging."
             )
         if self.webhook_allow_private_ips:
             raise ValueError("WEBHOOK_ALLOW_PRIVATE_IPS must be false in production/staging.")

@@ -1,5 +1,37 @@
+import http from "node:http";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
+
+function rawHttpGet(
+  urlStr: string,
+  reqPath: string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; body: string }> {
+  const parsed = new URL(urlStr);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80)),
+        path: reqPath,
+        method: "GET",
+        headers,
+      },
+      (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          body += chunk;
+        });
+        res.on("end", () => {
+          resolve({ status: res.statusCode ?? 0, body });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
 
 test("full enterprise document lifecycle through browser UI", async ({
   context,
@@ -579,4 +611,98 @@ test("PR #2 Stage 2 detailed audit log and personal activity RBAC", async ({
   await expect(page.getByLabel("Active Organization")).toContainText(
     "Audit Stage2 E2E Org",
   );
+});
+
+test("PR #2 Stage 4 development email outbox viewer signed-out password-reset flow", async ({
+  page,
+}) => {
+  const email = `e2e-outbox-${Date.now()}@acme.com`;
+  await page.goto("/register");
+  await page.getByLabel(/full name/i).fill("Outbox E2E User");
+  await page.getByLabel(/work email/i).fill(email);
+  await page.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await page.getByRole("button", { name: /create account/i }).click();
+  await expect(page).toHaveURL(/\/overview/, { timeout: 20_000 });
+
+  await page.getByRole("button", { name: /sign out/i }).click();
+  await expect(page).toHaveURL(/\/login/, { timeout: 20_000 });
+
+  await page.goto("/forgot-password");
+  await page.getByLabel(/email/i).fill(email);
+  await page.getByRole("button", { name: /send reset link/i }).click();
+  await expect(page.getByText(/reset link/i).first()).toBeVisible();
+
+  await page.goto("/dev/outbox");
+  await expect(
+    page.getByText("Development Only · Memory-Only"),
+  ).toBeVisible();
+  await expect(page.getByText(`To: ${email}`).first()).toBeVisible();
+  await expect(page.getByTitle("Email HTML preview")).toHaveAttribute(
+    "sandbox",
+    "",
+  );
+
+  // Verify Refresh + Plain Text + HTML toggle
+  await page.getByRole("button", { name: /^refresh$/i }).click();
+  await expect(page.getByText(`To: ${email}`).first()).toBeVisible();
+  await page.getByRole("button", { name: /plain text/i }).click();
+  await expect(page.locator("pre")).toContainText("/reset-password?token=");
+  await page.getByRole("button", { name: /html preview/i }).click();
+  await expect(page.getByTitle("Email HTML preview")).toBeVisible();
+
+  // Live security boundary checks over real HTTP against Next.js proxy & FastAPI
+  const webBase = process.env.PLAYWRIGHT_BASE_URL || "http://127.0.0.1:3100";
+  const apiBase = process.env.BACKEND_INTERNAL_URL || "http://127.0.0.1:8100";
+  const webHost = new URL(webBase).host;
+
+  // 1. Direct backend rejects missing or spoofed X-Dev-Outbox-Key & remote Origin
+  const directMissing = await rawHttpGet(apiBase, "/api/v1/dev/outbox");
+  expect(directMissing.status).toBe(403);
+  const directSpoof = await rawHttpGet(apiBase, "/api/v1/dev/outbox", {
+    "X-Dev-Outbox-Key": "browser-spoofed-secret",
+  });
+  expect(directSpoof.status).toBe(403);
+  const directOrigin = await rawHttpGet(apiBase, "/api/v1/dev/outbox", {
+    Origin: "https://evil.example.com",
+  });
+  expect(directOrigin.status).toBe(403);
+
+  // 2. Next.js proxy rejects remote/malformed Host, X-Forwarded-Host, and remote Origin
+  const badHeaderSets: Array<Record<string, string>> = [
+    { Host: "evil.example.com" },
+    { Host: "localhost:3000, evil.com" },
+    { Host: "[::1]evil" },
+    { Host: webHost, "X-Forwarded-Host": "attacker.example.com" },
+    { Host: webHost, Origin: "https://evil.example.com" },
+  ];
+  for (const badHeaders of badHeaderSets) {
+    const res = await rawHttpGet(webBase, "/api/v1/dev/outbox", badHeaders);
+    expect(res.status).toBe(403);
+    expect(res.body).not.toContain(email);
+  }
+
+  // 3. Path smuggling attempts cannot bypass Host/proxy checks or reach the outbox
+  for (const smuggledPath of [
+    "//api/v1/dev/outbox",
+    "/api/v1/health/%2e%2e/dev/outbox",
+    "/api/v1/dev%2foutbox",
+  ]) {
+    const res = await rawHttpGet(webBase, smuggledPath, {
+      Host: "evil.example.com",
+    });
+    expect([308, 400, 403, 404]).toContain(res.status);
+    expect(res.body).not.toContain(email);
+  }
+
+  // 4. Proxy strips browser-supplied X-Dev-Outbox-Key and overwrites with server secret
+  const proxySpoof = await rawHttpGet(webBase, "/api/v1/dev/outbox", {
+    Host: webHost,
+    "X-Dev-Outbox-Key": "browser-spoofed-secret",
+  });
+  expect(proxySpoof.status).toBe(200);
+  expect(proxySpoof.body).toContain(email);
+
+  // 5. Clear Outbox resets state cleanly
+  await page.getByRole("button", { name: /clear outbox/i }).click();
+  await expect(page.getByText(/no captured emails in memory yet/i)).toBeVisible();
 });

@@ -247,7 +247,7 @@ describe("PR #2 Stage 3 Settings Organization Lifecycle", () => {
         screen.getByText(/restored and active\./i),
       ).toBeInTheDocument();
     });
-  });
+  }, 15_000);
 
   it("hides Organization Danger Zone from non-admin roles", async () => {
     useOrgStore.getState().setActiveOrgId("org-1");

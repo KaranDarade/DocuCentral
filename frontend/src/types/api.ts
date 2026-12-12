@@ -394,3 +394,28 @@ export interface ApiErrorPayload {
     request_id?: string | null;
   };
 }
+
+export interface DevOutboxSummary {
+  id: string;
+  kind: string;
+  to: string;
+  subject: string;
+  action_url: string;
+  created_at: string;
+}
+
+export interface DevOutboxMessage extends DevOutboxSummary {
+  body: string;
+  html_body: string | null;
+}
+
+export interface DevOutboxListResponse {
+  items: DevOutboxSummary[];
+  total: number;
+  max_capacity: number;
+}
+
+export interface DevOutboxClearResponse {
+  cleared: number;
+  message: string;
+}
