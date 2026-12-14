@@ -79,7 +79,7 @@ class OrganizationExecutionLease(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "kind IN ('worker_external', 'rag_stream')",
+            "kind IN ('worker_external', 'rag_stream', 'audit_assistant')",
             name="ck_org_execution_leases_kind",
         ),
         Index("idx_org_exec_leases_active", "organization_id", "lease_expires_at"),

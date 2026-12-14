@@ -5,8 +5,9 @@ import json
 import math
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 import httpx
@@ -227,6 +228,355 @@ class DeterministicAIProvider:
             )
         return {"fields": fields}
 
+    @staticmethod
+    def _parse_reference_now(user_prompt: str) -> datetime:
+        match = re.search(r"Current UTC time:\s*([0-9T:\-+Z.]+)", user_prompt)
+        if match:
+            raw_iso = match.group(1).replace("Z", "+00:00")
+            try:
+                parsed = datetime.fromisoformat(raw_iso)
+                return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+            except ValueError:
+                pass
+        return datetime.now(UTC)
+
+    @staticmethod
+    def _extract_current_question(user_prompt: str) -> str:
+        match = re.search(r"Question:\s*(.+)$", user_prompt.strip(), flags=re.MULTILINE)
+        if match:
+            return match.group(1).strip()
+        lines = [line.strip() for line in user_prompt.splitlines() if line.strip()]
+        return lines[-1] if lines else user_prompt.strip()
+
+    @classmethod
+    def _heuristic_audit_intent(cls, user_prompt: str) -> dict[str, Any]:
+        now = cls._parse_reference_now(user_prompt)
+        question = cls._extract_current_question(user_prompt)
+        low = " ".join(question.lower().split())
+
+        # Reject mutating or cross-tenant/SQL requests cleanly as out_of_scope
+        out_of_scope_markers = (
+            "select ",
+            "drop table",
+            "insert into",
+            "update audit",
+            "delete from",
+            "deactivate org",
+            "restore org",
+            "change role",
+            "make admin",
+            "grant permission",
+            "run workflow",
+            "trigger webhook",
+            "archive this document",
+            "delete this document",
+            "other organization",
+            "another organization",
+            "another tenant",
+            "across all org",
+        )
+        if any(marker in low for marker in out_of_scope_markers):
+            return {
+                "intent_type": "out_of_scope",
+                "actions": [],
+                "include_assistant_usage": False,
+                "limit": 20,
+                "sort_order": "desc",
+                "clarification_reason": (
+                    "The AI Audit Assistant is strictly read-only, scoped to your current "
+                    "organization, and never executes SQL or administrative mutations."
+                ),
+            }
+
+        # Underspecified or ambiguous pronouns require clarification
+        low_clean = low.rstrip("?!. ")
+        vague_phrases = {
+            "what happened",
+            "check that",
+            "show details",
+            "show them",
+            "what did he do",
+            "what did she do",
+            "what did they do",
+            "help",
+        }
+        has_ambiguous_pronoun = bool(re.search(r"\b(it|that|him|her|they|he|she)\b", low_clean))
+        has_concrete_entity = any(
+            kw in low_clean
+            for kw in (
+                "archived",
+                "uploaded",
+                "lifecycle",
+                "actor",
+                "event",
+                "review",
+                "document",
+            )
+        )
+        if (
+            len(low_clean) < 8
+            or low_clean in vague_phrases
+            or (has_ambiguous_pronoun and not has_concrete_entity)
+        ):
+            return {
+                "intent_type": "needs_clarification",
+                "actions": [],
+                "include_assistant_usage": False,
+                "limit": 20,
+                "sort_order": "desc",
+                "clarification_reason": (
+                    "Please specify what audit activity you want to inspect (for example, an "
+                    "action type, actor name/email, document name, or date range)."
+                ),
+            }
+
+        limit = 20
+        limit_match = re.search(r"\b(?:last|top|first|recent)\s+(\d{1,3})\b", low)
+        if limit_match:
+            limit = min(max(int(limit_match.group(1)), 1), 50)
+
+        sort_order = (
+            "asc" if any(w in low for w in ("oldest", "earliest", "chronological")) else "desc"
+        )
+
+        date_from: datetime | None = None
+        date_to: datetime | None = None
+        comparison_date_from: datetime | None = None
+        comparison_date_to: datetime | None = None
+
+        if "last month" in low:
+            first_this_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            date_to = first_this_month - timedelta(seconds=1)
+            date_from = date_to.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        elif "this week" in low and ("compare" in low or "vs" in low) and "last week" in low:
+            start_this_week = (now - timedelta(days=now.weekday())).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            date_from = start_this_week
+            date_to = now
+            comparison_date_from = start_this_week - timedelta(days=7)
+            comparison_date_to = start_this_week - timedelta(seconds=1)
+        elif "yesterday" in low:
+            start_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            date_from = start_today - timedelta(days=1)
+            date_to = start_today - timedelta(seconds=1)
+        elif "today" in low:
+            date_from = now.replace(hour=0, minute=0, second=0, microsecond=0)
+            date_to = now
+        elif "last week" in low:
+            date_from = now - timedelta(days=7)
+            date_to = now
+        else:
+            days_match = re.search(r"\blast\s+(\d{1,3})\s+days?\b", low)
+            if days_match:
+                days_val = min(max(int(days_match.group(1)), 1), 365)
+                date_from = now - timedelta(days=days_val)
+                date_to = now
+
+        actions: list[str] = []
+        resource_type: str | None = None
+        include_assistant_usage = False
+
+        if any(p in low for p in ("assistant usage", "audit assistant", "assistant_queried")):
+            actions.append("audit.assistant_queried")
+            resource_type = "audit_assistant"
+            include_assistant_usage = True
+        if any(p in low for p in ("lifecycle", "deactivated", "restored", "renamed")):
+            actions.extend(
+                [
+                    "organization.created",
+                    "organization.updated",
+                    "organization.deactivated",
+                    "organization.restored",
+                ]
+            )
+            resource_type = "organization"
+        if "archived" in low:
+            actions.append("document.archived")
+            resource_type = resource_type or "document"
+        if "permanently deleted" in low or "deleted permanently" in low:
+            actions.append("document.permanently_deleted")
+            resource_type = resource_type or "document"
+        if "uploaded" in low:
+            actions.append("document.uploaded")
+            resource_type = resource_type or "document"
+        if "parsed" in low:
+            actions.append("document.parsed")
+            resource_type = resource_type or "document"
+        if "extracted" in low or "extraction" in low:
+            actions.append("document.extracted")
+            resource_type = resource_type or "document"
+        if "reprocess" in low or "replayed" in low:
+            if "job" in low or "replay" in low:
+                actions.append("job.replayed")
+            else:
+                actions.append("document.reprocess_enqueued")
+        if "approved" in low:
+            actions.append("review.approve")
+            resource_type = resource_type or "review_task"
+        if "rejected" in low:
+            actions.append("review.reject")
+            resource_type = resource_type or "review_task"
+        if "reviewed" in low and "approved" not in low and "rejected" not in low:
+            actions.append("review")
+            resource_type = resource_type or "review_task"
+        if "workflow" in low and not actions:
+            actions.append("workflow")
+            resource_type = "workflow_rule"
+        if ("invite" in low or "member" in low or "role" in low) and not actions:
+            actions.append("organization")
+
+        actor_query: str | None = None
+        if "system worker" in low or "by system" in low:
+            actor_query = "system"
+        else:
+            email_match = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", question)
+            if email_match:
+                actor_query = email_match.group(0)
+            else:
+                by_match = re.search(
+                    r"\b(?:by|user|actor)\s+([A-Za-z][A-Za-z0-9_.-]{1,40}(?:\s+[A-Za-z][A-Za-z0-9_.-]{1,40})?)",
+                    question,
+                )
+                if by_match:
+                    candidate = by_match.group(1).strip()
+                    stop_tokens = {
+                        "last",
+                        "this",
+                        "today",
+                        "yesterday",
+                        "organization",
+                        "date",
+                        "action",
+                        "type",
+                    }
+                    kept = [w for w in candidate.split() if w.lower() not in stop_tokens]
+                    if kept:
+                        actor_query = " ".join(kept)
+                if actor_query is None:
+                    did_match = re.search(r"\bdid\s+([A-Z][a-zA-Z0-9_.-]{1,40})\s+", question)
+                    if did_match:
+                        actor_query = did_match.group(1).strip()
+
+        doc_query: str | None = None
+        doc_match = re.search(
+            r'["\']([^"\']+\.[a-zA-Z0-9]{2,6})["\']|([\w-]+\.(?:pdf|docx|xlsx|txt|png|jpg))',
+            question,
+            flags=re.IGNORECASE,
+        )
+        if doc_match:
+            doc_query = (doc_match.group(1) or doc_match.group(2) or "").strip()
+
+        is_summary = any(
+            kw in low
+            for kw in (
+                "how many",
+                "count",
+                "top actor",
+                "most active",
+                "frequency",
+                "breakdown",
+                "summarize",
+                "summary",
+                "compare",
+                "statistics",
+            )
+        )
+
+        return {
+            "intent_type": "summarize_patterns" if is_summary else "query_events",
+            "actions": actions[:8],
+            "include_assistant_usage": include_assistant_usage,
+            "actor_query": actor_query,
+            "resource_type": resource_type,
+            "document_query": doc_query,
+            "date_from": date_from.isoformat() if date_from else None,
+            "date_to": date_to.isoformat() if date_to else None,
+            "comparison_date_from": (
+                comparison_date_from.isoformat() if comparison_date_from else None
+            ),
+            "comparison_date_to": comparison_date_to.isoformat() if comparison_date_to else None,
+            "sort_order": sort_order,
+            "limit": limit,
+        }
+
+    @staticmethod
+    def _heuristic_audit_summary(user_prompt: str) -> dict[str, Any]:
+        block_match = re.search(
+            r"<untrusted_audit_records>\s*(\{.*\})\s*</untrusted_audit_records>",
+            user_prompt,
+            flags=re.DOTALL,
+        )
+        raw_json = block_match.group(1) if block_match else user_prompt
+        payload = _extract_json_block(raw_json)
+        total = int(payload.get("total_matching", 0))
+        returned = int(payload.get("returned_count", 0))
+        action_counts = payload.get("action_counts") or []
+        top_actors = payload.get("top_actors") or []
+        events = payload.get("events") or []
+        comp = payload.get("comparison_counts")
+
+        if total == 0:
+            return {
+                "summary": "No matching audit events were found for this organization.",
+                "highlights": [],
+            }
+
+        summary = (
+            f"Found {total} matching audit event{'s' if total != 1 else ''} (showing {returned})."
+        )
+        highlights: list[dict[str, Any]] = []
+        if action_counts:
+            first_act = action_counts[0]
+            highlights.append(
+                {
+                    "text": (
+                        f"Top action: {first_act['action']} ({first_act['count']} matching events)."
+                    ),
+                    "evidence_type": "action_aggregate",
+                    "event_aliases": [],
+                    "aggregate_key": str(first_act["action"]),
+                }
+            )
+        if top_actors:
+            first_actor = top_actors[0]
+            alias = str(first_actor["actor_alias"])
+            highlights.append(
+                {
+                    "text": f"Most active actor: {alias} ({first_actor['count']} events).",
+                    "evidence_type": "actor_aggregate",
+                    "event_aliases": [],
+                    "aggregate_key": alias,
+                }
+            )
+        if events:
+            first_ev = events[0]
+            evt_alias = str(first_ev["event_alias"])
+            highlights.append(
+                {
+                    "text": (
+                        f"Most recent event: {first_ev['action']} by "
+                        f"{first_ev['actor_alias']} at {first_ev['created_at']}."
+                    ),
+                    "evidence_type": "event",
+                    "event_aliases": [evt_alias],
+                    "aggregate_key": None,
+                }
+            )
+        if isinstance(comp, dict):
+            highlights.append(
+                {
+                    "text": (
+                        f"Period count comparison: {comp.get('primary_total', 0)} events vs. "
+                        f"{comp.get('comparison_total', 0)} baseline events."
+                    ),
+                    "evidence_type": "period_comparison",
+                    "event_aliases": [],
+                    "aggregate_key": "comparison_counts",
+                }
+            )
+        return {"summary": summary, "highlights": highlights}
+
     async def generate_json(
         self,
         *,
@@ -237,7 +587,11 @@ class DeterministicAIProvider:
         _ = json_schema
         t0 = time.perf_counter()
         low_sys = system_prompt.lower()
-        if "classify" in low_sys:
+        if "task:audit_intent" in low_sys or "audit query intent" in low_sys:
+            data = self._heuristic_audit_intent(user_prompt)
+        elif "task:audit_summary" in low_sys or "audit explanation" in low_sys:
+            data = self._heuristic_audit_summary(user_prompt)
+        elif "classify" in low_sys:
             data = self._heuristic_classify(user_prompt)
         elif "extract" in low_sys:
             data = self._heuristic_extract(user_prompt)
@@ -310,13 +664,25 @@ class OllamaAIProvider:
     embed_provider_name = "ollama"
 
     def __init__(
-        self, *, base_url: str, chat_model: str, embed_model: str, embed_dim: int = 768
+        self,
+        *,
+        base_url: str,
+        chat_model: str,
+        embed_model: str,
+        embed_dim: int = 768,
+        http_client_factory: Callable[[float], httpx.AsyncClient] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model_name = chat_model
         self.embed_model = embed_model
         self.embed_model_name = embed_model
         self.embed_dim = embed_dim
+        self._http_client_factory = http_client_factory
+
+    def _build_client(self, timeout: float) -> httpx.AsyncClient:
+        if self._http_client_factory is not None:
+            return self._http_client_factory(timeout)
+        return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
 
     async def generate_json(
         self,
@@ -338,8 +704,10 @@ class OllamaAIProvider:
         }
         if self.model_name.lower().startswith("qwen3"):
             payload["think"] = False
-        async with httpx.AsyncClient(timeout=180.0) as client:
+        async with self._build_client(180.0) as client:
             resp = await client.post(f"{self.base_url}/api/chat", json=payload)
+            if 300 <= resp.status_code < 400:
+                raise AIProviderError("Ollama HTTP redirects are forbidden for endpoint security.")
             if resp.status_code >= 400:
                 raise AIProviderError(f"Ollama error {resp.status_code}: {resp.text[:300]}")
             body = resp.json()
@@ -384,9 +752,11 @@ class OllamaAIProvider:
         if self.model_name.lower().startswith("qwen3"):
             payload["think"] = False
         async with (
-            httpx.AsyncClient(timeout=180.0) as client,
+            self._build_client(180.0) as client,
             client.stream("POST", f"{self.base_url}/api/chat", json=payload) as resp,
         ):
+            if 300 <= resp.status_code < 400:
+                raise AIProviderError("Ollama HTTP redirects are forbidden for endpoint security.")
             if resp.status_code >= 400:
                 raise AIProviderError(f"Ollama stream error {resp.status_code}")
             async for line in resp.aiter_lines():
@@ -403,11 +773,13 @@ class OllamaAIProvider:
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with self._build_client(120.0) as client:
             resp = await client.post(
                 f"{self.base_url}/api/embed",
                 json={"model": self.embed_model, "input": texts},
             )
+            if 300 <= resp.status_code < 400:
+                raise AIProviderError("Ollama HTTP redirects are forbidden for endpoint security.")
             if resp.status_code >= 400:
                 raise AIProviderError(f"Ollama embed error {resp.status_code}: {resp.text[:300]}")
             data = resp.json()
