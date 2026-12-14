@@ -232,7 +232,14 @@ def test_staging_compose_port_isolation_and_rendered_env(
         assert dev_proc.returncode == 0, dev_proc.stderr
         rendered_backend_env = json.loads(dev_proc.stdout)["services"]["backend"]["environment"]
         kwargs = {k.lower(): v for k, v in rendered_backend_env.items() if v != ""}
-        kwargs["cors_origins"] = json.loads(kwargs["cors_origins"])
+        for list_key in (
+            "cors_origins",
+            "trusted_proxy_cidrs",
+            "audit_assistant_trusted_ollama_hosts",
+            "audit_assistant_trusted_ollama_cidrs",
+        ):
+            if list_key in kwargs and isinstance(kwargs[list_key], str):
+                kwargs[list_key] = json.loads(kwargs[list_key])
         with pytest.raises(ValidationError):
             Settings(**kwargs)
 
@@ -257,12 +264,20 @@ def test_staging_compose_port_isolation_and_rendered_env(
         assert raw_env["SESSION_COOKIE_SECURE"] == "true"
         assert raw_env["TRUST_PROXY_HEADERS"] == "true"
         kwargs = {k.lower(): v for k, v in raw_env.items() if v != ""}
-        kwargs["cors_origins"] = json.loads(kwargs["cors_origins"])
-        if "trusted_proxy_cidrs" in kwargs and isinstance(kwargs["trusted_proxy_cidrs"], str):
-            kwargs["trusted_proxy_cidrs"] = json.loads(kwargs["trusted_proxy_cidrs"])
+        for list_key in (
+            "cors_origins",
+            "trusted_proxy_cidrs",
+            "audit_assistant_trusted_ollama_hosts",
+            "audit_assistant_trusted_ollama_cidrs",
+        ):
+            if list_key in kwargs and isinstance(kwargs[list_key], str):
+                kwargs[list_key] = json.loads(kwargs[list_key])
         validated = Settings(**kwargs)
         assert validated.session_cookie_secure is True
         assert validated.trust_proxy_headers is True
+        assert validated.audit_assistant_allow_external_ai is False
+        assert validated.audit_assistant_trusted_ollama_hosts == []
+        assert validated.audit_assistant_trusted_ollama_cidrs == []
         if svc_name == "backend":
             assert validated.trusted_proxy_cidrs == ["172.30.0.2/32"]
 

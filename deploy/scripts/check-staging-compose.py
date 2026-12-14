@@ -155,6 +155,12 @@ def main() -> int:
         if svc_env.get("DEV_OUTBOX_TRUSTED_CIDRS", "") != "":
             print(f"FAIL: {svc_name} DEV_OUTBOX_TRUSTED_CIDRS must be empty in staging", file=sys.stderr)
             return 1
+        if str(svc_env.get("AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI", "false")).lower() != "false":
+            print(
+                f"FAIL: {svc_name} AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI must default to false in staging",
+                file=sys.stderr,
+            )
+            return 1
 
     frontend_env: dict[str, str] = dict(services["frontend"].get("environment") or {})  # type: ignore[arg-type]
     if (
