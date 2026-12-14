@@ -1,7 +1,7 @@
 # DocuCentral Staging & Production Deployment Runbook
 
 ## 1. Prerequisites
-- PostgreSQL 18 with the `vector` (`pgvector`) extension installed (`pgvector/pgvector:pg18`).
+- PostgreSQL 18 with the `vector` (`pgvector`) extension installed (`pgvector/pgvector:pg18`). When `pgvector` is installed on the server, a privileged database administrator (`postgres` or equivalent) **must** pre-provision `CREATE EXTENSION IF NOT EXISTS vector;` in each target database before `docucentral_migrator` (`NOSUPERUSER`) runs Alembic migrations (`docker/init-roles.sh` and CI do this automatically; environments lacking `pgvector` fall back automatically to `embedding_arr`).
 - Dedicated four-role database setup initialized via `docker/init-roles.sh`:
   - `docucentral_migrator` (`NOSUPERUSER`, schema owner running Alembic migrations)
   - `docucentral_app` (`NOINHERIT NOBYPASSRLS`, FastAPI runtime role)

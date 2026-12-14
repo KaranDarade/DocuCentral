@@ -98,7 +98,7 @@ Private Network:
 ## 6. Deployment, Monitoring, Worker Recovery & Rollback
 
 - **Deploy:** `docker compose -f docker-compose.yml -f docker-compose.staging.yml up -d --build`
-- **Migrations:** Run automatically before API startup (`alembic upgrade head` using `docucentral_migrator`), or run manually first cleanly in maintenance windows.
+- **Migrations:** Run automatically before API startup (`alembic upgrade head` using non-superuser `docucentral_migrator`), or run manually first cleanly in maintenance windows. Note: on managed PostgreSQL or any fresh database where `pgvector` is available on the server, a database administrator (`postgres`/superuser) must execute `CREATE EXTENSION IF NOT EXISTS vector;` inside the target database before `docucentral_migrator` runs `alembic upgrade head` (migration `0001_phase1_foundation` treats an already-provisioned `vector` extension as a privilege-free `IF NOT EXISTS` no-op, whereas environments without `pgvector` use the `embedding_arr` fallback).
 - **Monitoring & Logs:** Probe `GET /health` and `GET /health/ready`; alert on container restarts, 5xx spikes, `processing_jobs` with `status='dead'`, and disk/memory thresholds.
 - **Worker Recovery & Dead-Letter Replay:** Stuck leases are automatically reaped after `WORKER_LEASE_SECONDS`. Dead-letter jobs (`status='dead'`) preserve `last_error`; after fixing root cause (e.g., temporary upstream outage), replay via `POST /api/v1/documents/{id}/reprocess`.
 - **Rollback:** Check out previous Git tag/commit (`git checkout <prev_sha>`), run `alembic downgrade -1` only if a schema migration was included and is backward-incompatible, and redeploy `up -d`.

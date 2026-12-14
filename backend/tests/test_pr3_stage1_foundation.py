@@ -286,6 +286,15 @@ async def test_migration_0008_upgrade_downgrade_active_lease_block_and_concurren
 
     db_conn = await asyncpg.connect(target_dsn)
     try:
+        # Mirror CI / docker/init-roles.sh: DBA provisions pgvector when available
+        # before least-privilege docucentral_migrator executes 0001..0008.
+        await db_conn.execute(
+            "DO $$ BEGIN "
+            "IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN "
+            "CREATE EXTENSION IF NOT EXISTS vector; "
+            "END IF; "
+            "END $$;"
+        )
         await db_conn.execute("ALTER ROLE docucentral_migrator WITH PASSWORD 'ci_migrator_pw';")
         await db_conn.execute("ALTER ROLE docucentral_app WITH PASSWORD 'app_pw';")
         await db_conn.execute("ALTER ROLE docucentral_worker WITH PASSWORD 'wrk_pw';")
@@ -314,6 +323,65 @@ async def test_migration_0008_upgrade_downgrade_active_lease_block_and_concurren
         get_settings.cache_clear()
 
         await asyncio.to_thread(command.upgrade, alembic_cfg, "head")
+
+        # Verify least-privilege role posture + pgvector / fallback column parity
+        verify_conn = await asyncpg.connect(target_dsn)
+        try:
+            role_rows = await verify_conn.fetch(
+                "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls, rolinherit "
+                "FROM pg_catalog.pg_roles "
+                "WHERE rolname IN ("
+                "'docucentral_migrator', 'docucentral_app', "
+                "'docucentral_worker', 'docucentral_queue_definer'"
+                ")"
+            )
+            roles = {r["rolname"]: r for r in role_rows}
+            assert set(roles) == {
+                "docucentral_migrator",
+                "docucentral_app",
+                "docucentral_worker",
+                "docucentral_queue_definer",
+            }
+            for rname, rrow in roles.items():
+                assert rrow["rolsuper"] is False, rname
+                assert rrow["rolcreatedb"] is False, rname
+                assert rrow["rolcreaterole"] is False, rname
+                if rname == "docucentral_queue_definer":
+                    assert rrow["rolbypassrls"] is True
+                else:
+                    assert rrow["rolbypassrls"] is False, rname
+                if rname != "docucentral_migrator":
+                    assert rrow["rolinherit"] is False, rname
+
+            vec_available = await verify_conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector')"
+            )
+            vec_installed = await verify_conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
+            )
+            has_vec_col = await verify_conn.fetchval(
+                "SELECT EXISTS ("
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'document_chunks' "
+                "AND column_name = 'embedding'"
+                ")"
+            )
+            has_arr_col = await verify_conn.fetchval(
+                "SELECT EXISTS ("
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = 'document_chunks' "
+                "AND column_name = 'embedding_arr'"
+                ")"
+            )
+            assert has_arr_col is True
+            if vec_available:
+                assert vec_installed is True
+                assert has_vec_col is True
+            else:
+                assert vec_installed is False
+                assert has_vec_col is False
+        finally:
+            await verify_conn.close()
 
         # Verify invalid lease kind rejected; valid kinds accepted
         app_conn = await asyncpg.connect(app_dsn)
@@ -478,6 +546,108 @@ async def test_migration_0008_upgrade_downgrade_active_lease_block_and_concurren
                 os.environ[k] = val
         get_settings.cache_clear()
 
+        cleanup_conn = await asyncpg.connect(postgres_db_dsn)
+        try:
+            await cleanup_conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = $1 AND pid <> pg_backend_pid()",
+                disposable_db,
+            )
+            await cleanup_conn.execute(f'DROP DATABASE IF EXISTS "{disposable_db}"')
+        finally:
+            await cleanup_conn.close()
+
+
+async def test_least_privilege_migrator_extension_provisioning_semantics() -> None:
+    """Verify NOSUPERUSER migrator cannot create untrusted extensions unless DBA pre-provisions."""
+    disposable_db = f"docucentral_extperm_{uuid.uuid4().hex[:8]}"
+    parsed = urlparse(_to_asyncpg_dsn(DEFAULT_ADMIN_URL))
+    postgres_db_dsn = urlunparse(parsed._replace(path="/postgres"))
+    target_dsn = urlunparse(parsed._replace(path=f"/{disposable_db}"))
+    migrator_dsn = urlunparse(
+        parsed._replace(
+            netloc=f"docucentral_migrator:ci_migrator_pw@{parsed.hostname}:{parsed.port or 5432}",
+            path=f"/{disposable_db}",
+        )
+    )
+
+    admin_conn = await asyncpg.connect(postgres_db_dsn)
+    try:
+        await admin_conn.execute(f'CREATE DATABASE "{disposable_db}"')
+    finally:
+        await admin_conn.close()
+
+    try:
+        db_conn = await asyncpg.connect(target_dsn)
+        try:
+            await db_conn.execute("ALTER ROLE docucentral_migrator WITH PASSWORD 'ci_migrator_pw';")
+            await db_conn.execute("ALTER SCHEMA public OWNER TO docucentral_migrator;")
+            await db_conn.execute("GRANT USAGE, CREATE ON SCHEMA public TO docucentral_migrator;")
+            ext_name = await db_conn.fetchval(
+                """
+                SELECT v.name
+                FROM pg_available_extension_versions v
+                WHERE v.name IN ('vector', 'file_fdw')
+                  AND v.trusted = false
+                  AND NOT EXISTS (SELECT 1 FROM pg_extension e WHERE e.extname = v.name)
+                ORDER BY CASE WHEN v.name = 'vector' THEN 0 ELSE 1 END
+                LIMIT 1
+                """
+            )
+            assert ext_name in {"vector", "file_fdw"}
+        finally:
+            await db_conn.close()
+
+        # Before DBA provisioning, NOSUPERUSER docucentral_migrator is denied extension creation
+        migrator_conn = await asyncpg.connect(migrator_dsn)
+        try:
+            with pytest.raises(asyncpg.InsufficientPrivilegeError):
+                if ext_name == "vector":
+                    await migrator_conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                else:
+                    await migrator_conn.execute("CREATE EXTENSION IF NOT EXISTS file_fdw;")
+        finally:
+            await migrator_conn.close()
+
+        # Once DBA provisions the extension, identical 0001-style IF NOT EXISTS succeeds as no-op
+        dba_conn = await asyncpg.connect(target_dsn)
+        try:
+            if ext_name == "vector":
+                await dba_conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+            else:
+                await dba_conn.execute("CREATE EXTENSION IF NOT EXISTS file_fdw;")
+        finally:
+            await dba_conn.close()
+
+        migrator_conn2 = await asyncpg.connect(migrator_dsn)
+        try:
+            if ext_name == "vector":
+                await migrator_conn2.execute(
+                    """
+                    DO $$
+                    BEGIN
+                        IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN
+                            CREATE EXTENSION IF NOT EXISTS vector;
+                        END IF;
+                    END $$;
+                    """
+                )
+            else:
+                await migrator_conn2.execute(
+                    """
+                    DO $$
+                    BEGIN
+                        IF EXISTS (
+                            SELECT 1 FROM pg_available_extensions WHERE name = 'file_fdw'
+                        ) THEN
+                            CREATE EXTENSION IF NOT EXISTS file_fdw;
+                        END IF;
+                    END $$;
+                    """
+                )
+        finally:
+            await migrator_conn2.close()
+    finally:
         cleanup_conn = await asyncpg.connect(postgres_db_dsn)
         try:
             await cleanup_conn.execute(
