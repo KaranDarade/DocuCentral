@@ -1,20 +1,15 @@
 "use client";
 
-import Link from "next/link";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import {
-  Archive,
-  ChevronDown,
-  ChevronUp,
-  FileText,
-  Search,
-  Trash2,
-  User as UserIcon,
-} from "lucide-react";
+import { Search } from "lucide-react";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
-import type { AuditEventListResponse, AuditEventResponse } from "@/types/api";
+import type {
+  AppliedAuditFiltersResponse,
+  AuditEventListResponse,
+  AuditEventResponse,
+} from "@/types/api";
 import {
   Card,
   CardContent,
@@ -23,9 +18,96 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Alert } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { AuditEventRow } from "@/components/audit/audit-event-row";
+
+export interface AuditEventFeedFilters {
+  search?: string;
+  actor?: string;
+  action?: string;
+  resourceType?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  handoffNotices?: string[];
+}
+
+export function appliedFiltersToFeedFilters(
+  applied: AppliedAuditFiltersResponse,
+): AuditEventFeedFilters {
+  const notices: string[] = [];
+
+  let action = "";
+  if (applied.actions.length === 1) {
+    action = applied.actions[0];
+  } else if (applied.actions.length > 1) {
+    const prefixes = new Set(
+      applied.actions.map((item) => item.split(".")[0]).filter(Boolean),
+    );
+    if (prefixes.size === 1) {
+      const prefix = Array.from(prefixes)[0] ?? "";
+      action = prefix;
+      notices.push(
+        `Action filter broadened: multiple specific actions (${applied.actions.join(", ")}) were mapped to prefix "${prefix}" because the Audit Log selector accepts a single action.`,
+      );
+    } else {
+      notices.push(
+        `Action filter omitted: mixed-domain actions (${applied.actions.join(", ")}) cannot be narrowed simultaneously in the single-action Audit Log selector.`,
+      );
+    }
+  }
+
+  let search = "";
+  if (applied.search_query && applied.document_query) {
+    search = applied.search_query;
+    notices.push(
+      `Document filter "${applied.document_query}" could not be combined separately alongside search "${applied.search_query}".`,
+    );
+  } else if (applied.search_query) {
+    search = applied.search_query;
+  } else if (applied.document_query) {
+    search = applied.document_query;
+    notices.push(
+      `Document query "${applied.document_query}" was placed into general Audit Log search (matches filenames, titles, actors, and IDs).`,
+    );
+  }
+
+  const dateFrom = applied.date_from ? applied.date_from.slice(0, 10) : "";
+  const dateTo = applied.date_to ? applied.date_to.slice(0, 10) : "";
+  const hasSubDayStart =
+    Boolean(applied.date_from) &&
+    !/T00:00:00(\.0+)?(Z|\+00:00)$/.test(applied.date_from ?? "");
+  const hasSubDayEnd =
+    Boolean(applied.date_to) &&
+    !/T23:59:59(\.999\d*)?(Z|\+00:00)$/.test(applied.date_to ?? "");
+  if (hasSubDayStart || hasSubDayEnd) {
+    notices.push(
+      `Time window broadened to full UTC day boundaries (${dateFrom || "start"} to ${dateTo || "now"}) in the Audit Log date inputs.`,
+    );
+  }
+
+  if (applied.sort_order === "asc") {
+    notices.push(
+      "Sort order note: Audit Log always displays newest events first (oldest-first assistant ordering is not applied).",
+    );
+  }
+
+  if (applied.comparison_date_from && applied.comparison_date_to) {
+    notices.push(
+      `Comparison baseline (${applied.comparison_date_from.slice(0, 10)} to ${applied.comparison_date_to.slice(0, 10)}) is not overlaid in Audit Log.`,
+    );
+  }
+
+  return {
+    search,
+    actor: applied.actor ?? "",
+    action,
+    resourceType: applied.resource_type ?? "",
+    dateFrom,
+    dateTo,
+    handoffNotices: notices,
+  };
+}
 
 interface AuditEventFeedProps {
   endpoint: string;
@@ -35,6 +117,7 @@ interface AuditEventFeedProps {
   emptyMessage: string;
   enabled?: boolean;
   hideActorFilter?: boolean;
+  initialFilters?: AuditEventFeedFilters;
 }
 
 const ACTION_OPTIONS = [
@@ -56,6 +139,8 @@ const ACTION_OPTIONS = [
   { value: "organization", label: "Organization & team events (all)" },
   { value: "rag", label: "Knowledge base events (all)" },
   { value: "job", label: "Background job events (all)" },
+  { value: "audit", label: "Audit assistant events (all)" },
+  { value: "audit.assistant_queried", label: "audit.assistant_queried" },
 ];
 
 const RESOURCE_OPTIONS = [
@@ -70,6 +155,7 @@ const RESOURCE_OPTIONS = [
   { value: "organization_member", label: "organization_member" },
   { value: "organization_invite", label: "organization_invite" },
   { value: "processing_job", label: "processing_job" },
+  { value: "audit_assistant", label: "audit_assistant" },
 ];
 
 export function AuditEventFeed({
@@ -80,18 +166,38 @@ export function AuditEventFeed({
   emptyMessage,
   enabled = true,
   hideActorFilter = false,
+  initialFilters,
 }: AuditEventFeedProps) {
   const activeOrgId = useOrgStore((s) => s.activeOrgId);
 
-  const [search, setSearch] = useState("");
-  const [actorFilter, setActorFilter] = useState("");
-  const [actionFilter, setActionFilter] = useState("");
-  const [resourceFilter, setResourceFilter] = useState("");
-  const [dateFrom, setDateFrom] = useState("");
-  const [dateTo, setDateTo] = useState("");
+  const [search, setSearch] = useState(initialFilters?.search ?? "");
+  const [actorFilter, setActorFilter] = useState(initialFilters?.actor ?? "");
+  const [actionFilter, setActionFilter] = useState(initialFilters?.action ?? "");
+  const [resourceFilter, setResourceFilter] = useState(
+    initialFilters?.resourceType ?? "",
+  );
+  const [dateFrom, setDateFrom] = useState(initialFilters?.dateFrom ?? "");
+  const [dateTo, setDateTo] = useState(initialFilters?.dateTo ?? "");
+  const [handoffNotices, setHandoffNotices] = useState<string[]>(
+    initialFilters?.handoffNotices ?? [],
+  );
   const [limit, setLimit] = useState(20);
   const [offset, setOffset] = useState(0);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+
+  const hasCustomActionOption =
+    Boolean(actionFilter) &&
+    !ACTION_OPTIONS.some((opt) => opt.value === actionFilter);
+  const effectiveActionOptions = hasCustomActionOption
+    ? [...ACTION_OPTIONS, { value: actionFilter, label: actionFilter }]
+    : ACTION_OPTIONS;
+
+  const hasCustomResourceOption =
+    Boolean(resourceFilter) &&
+    !RESOURCE_OPTIONS.some((opt) => opt.value === resourceFilter);
+  const effectiveResourceOptions = hasCustomResourceOption
+    ? [...RESOURCE_OPTIONS, { value: resourceFilter, label: resourceFilter }]
+    : RESOURCE_OPTIONS;
 
   const params = new URLSearchParams();
   params.set("limit", String(limit));
@@ -128,6 +234,7 @@ export function AuditEventFeed({
     setResourceFilter("");
     setDateFrom("");
     setDateTo("");
+    setHandoffNotices([]);
     setOffset(0);
   }
 
@@ -199,7 +306,7 @@ export function AuditEventFeed({
               }}
               className="h-10 w-full rounded-md border border-slate-300 bg-white px-2.5 text-sm text-[#111827] focus:border-[#0F766E] focus:outline-none"
             >
-              {ACTION_OPTIONS.map((opt) => (
+              {effectiveActionOptions.map((opt) => (
                 <option key={opt.value || "all"} value={opt.value}>
                   {opt.label}
                 </option>
@@ -217,7 +324,7 @@ export function AuditEventFeed({
               }}
               className="h-10 w-full rounded-md border border-slate-300 bg-white px-2.5 text-sm text-[#111827] focus:border-[#0F766E] focus:outline-none"
             >
-              {RESOURCE_OPTIONS.map((opt) => (
+              {effectiveResourceOptions.map((opt) => (
                 <option key={opt.value || "all"} value={opt.value}>
                   {opt.label}
                 </option>
@@ -251,6 +358,22 @@ export function AuditEventFeed({
       </CardHeader>
 
       <CardContent className="space-y-4">
+        {handoffNotices.length > 0 && (
+          <Alert variant="info" role="status" aria-label="Filter handoff notes">
+            <p className="font-medium">
+              Transferred filters from AI Audit Assistant with Audit Log
+              differences:
+            </p>
+            <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs">
+              {handoffNotices.map((note) => (
+                <li key={note} className="break-words">
+                  {note}
+                </li>
+              ))}
+            </ul>
+          </Alert>
+        )}
+
         {eventsQuery.isLoading ? (
           <div className="space-y-2 py-4">
             <p className="text-sm text-slate-500">Loading events...</p>
@@ -270,161 +393,14 @@ export function AuditEventFeed({
         ) : (
           <>
             <div className="divide-y divide-slate-100">
-              {items.map((ev: AuditEventResponse) => {
-                const isExpanded = Boolean(expandedIds[ev.id]);
-                const isPermanentDelete =
-                  ev.action === "document.permanently_deleted";
-                const isArchived =
-                  !isPermanentDelete &&
-                  (Boolean(ev.document_is_archived) ||
-                    ev.action === "document.archived");
-
-                return (
-                  <div key={ev.id} className="py-3.5 text-sm">
-                    <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-medium text-[#111827]">
-                            {ev.summary}
-                          </span>
-                          <Badge variant="secondary">{ev.action}</Badge>
-                          {isPermanentDelete && (
-                            <Badge
-                              variant="warning"
-                              className="border-rose-200 bg-rose-50 text-rose-700"
-                            >
-                              <Trash2 className="mr-1 h-3 w-3" />
-                              Permanently Deleted
-                            </Badge>
-                          )}
-                          {isArchived && (
-                            <Badge variant="warning">
-                              <Archive className="mr-1 h-3 w-3" />
-                              Archived
-                            </Badge>
-                          )}
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
-                          <span className="inline-flex items-center gap-1">
-                            <UserIcon className="h-3.5 w-3.5 text-slate-400" />
-                            <span className="font-medium text-slate-700">
-                              {ev.actor_name}
-                            </span>
-                            {ev.actor_email && (
-                              <span className="text-slate-500">
-                                ({ev.actor_email})
-                              </span>
-                            )}
-                          </span>
-
-                          {ev.document_filename && (
-                            <span className="inline-flex items-center gap-1">
-                              <FileText className="h-3.5 w-3.5 text-slate-400" />
-                              {ev.document_id && !isArchived && !isPermanentDelete ? (
-                                <Link
-                                  href={`/documents/${ev.document_id}`}
-                                  className="font-medium text-[#0F766E] hover:underline"
-                                >
-                                  {ev.document_filename}
-                                </Link>
-                              ) : (
-                                <span className="font-medium text-slate-700">
-                                  {ev.document_filename}
-                                </span>
-                              )}
-                            </span>
-                          )}
-
-                          <span className="text-slate-500">
-                            Resource: {ev.resource_type}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span className="text-xs text-slate-500">
-                          {new Date(ev.created_at).toLocaleString()}
-                        </span>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          aria-expanded={isExpanded}
-                          onClick={() => toggleExpanded(ev.id)}
-                          className="h-7 px-2 text-xs"
-                        >
-                          {isExpanded ? (
-                            <>
-                              Hide Details
-                              <ChevronUp className="ml-1 h-3.5 w-3.5" />
-                            </>
-                          ) : (
-                            <>
-                              Details
-                              <ChevronDown className="ml-1 h-3.5 w-3.5" />
-                            </>
-                          )}
-                        </Button>
-                      </div>
-                    </div>
-
-                    {isExpanded && (
-                      <div className="mt-2.5 rounded-md border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
-                        <div className="grid gap-2 sm:grid-cols-2">
-                          <div>
-                            <span className="font-medium text-slate-500">
-                              Event ID:
-                            </span>{" "}
-                            <span className="font-mono break-all">{ev.id}</span>
-                          </div>
-                          <div>
-                            <span className="font-medium text-slate-500">
-                              Resource ID:
-                            </span>{" "}
-                            <span className="font-mono break-all">
-                              {ev.resource_id ?? "—"}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="font-medium text-slate-500">
-                              Actor ID:
-                            </span>{" "}
-                            <span className="font-mono break-all">
-                              {ev.actor_user_id ?? "System Worker"}
-                            </span>
-                          </div>
-                          {ev.document_id && (
-                            <div>
-                              <span className="font-medium text-slate-500">
-                                Document ID:
-                              </span>{" "}
-                              <span className="font-mono break-all">
-                                {ev.document_id}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="mt-2.5">
-                          <p className="mb-1 font-medium text-slate-500">
-                            Sanitized Metadata
-                          </p>
-                          {Object.keys(ev.metadata_json ?? {}).length === 0 ? (
-                            <p className="text-slate-500 italic">
-                              No additional sanitized metadata recorded.
-                            </p>
-                          ) : (
-                            <pre className="overflow-x-auto rounded border border-slate-200 bg-white p-2 font-mono text-[11px] text-slate-800">
-                              {JSON.stringify(ev.metadata_json, null, 2)}
-                            </pre>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+              {items.map((ev: AuditEventResponse) => (
+                <AuditEventRow
+                  key={ev.id}
+                  event={ev}
+                  isExpanded={Boolean(expandedIds[ev.id])}
+                  onToggleExpanded={toggleExpanded}
+                />
+              ))}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3 text-xs text-slate-600">
