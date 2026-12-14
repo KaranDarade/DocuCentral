@@ -30,6 +30,7 @@ os.environ.setdefault("DATABASE_URL", DEFAULT_APP_URL)
 os.environ.setdefault("MIGRATOR_DATABASE_URL", DEFAULT_ADMIN_URL)
 
 from alembic import command  # noqa: E402
+from app.audit.router import audit_assistant_rate_limiter  # noqa: E402
 from app.auth.email import get_dev_outbox  # noqa: E402
 from app.auth.router import auth_rate_limiter  # noqa: E402
 from app.core.config import Settings, get_settings  # noqa: E402
@@ -70,6 +71,7 @@ def _run_migrations() -> None:
 async def _clean_db(_run_migrations: None) -> AsyncIterator[None]:
     """Reset runtime tables and role passwords before each test."""
     auth_rate_limiter.reset()
+    audit_assistant_rate_limiter.reset()
     get_dev_outbox().clear()
 
     engine = build_engine(DEFAULT_ADMIN_URL, pool_size=2, max_overflow=0)

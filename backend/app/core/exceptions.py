@@ -65,6 +65,11 @@ class RateLimitError(AppError):
     code = "rate_limit_exceeded"
 
 
+class ServiceUnavailableError(AppError):
+    status_code = 503
+    code = "service_unavailable"
+
+
 def _error_payload(code: str, message: str) -> dict[str, object]:
     return {
         "error": {

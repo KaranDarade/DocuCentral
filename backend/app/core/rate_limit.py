@@ -107,10 +107,25 @@ class SlidingWindowRateLimiter:
         self.window_seconds = window_seconds
         self.max_buckets = max(1, max_buckets)
 
-    def check(self, key: str, *, settings: Settings | None = None) -> None:
+    def check(
+        self,
+        key: str,
+        *,
+        settings: Settings | None = None,
+        max_requests: int | None = None,
+        window_seconds: int | None = None,
+    ) -> None:
         """Record a request for key or raise RateLimitError if window quota is exceeded."""
-        limit = settings.auth_rate_limit_max_requests if settings else self.max_requests
-        window = settings.auth_rate_limit_window_seconds if settings else self.window_seconds
+        limit = (
+            max_requests
+            if max_requests is not None
+            else (settings.auth_rate_limit_max_requests if settings else self.max_requests)
+        )
+        window = (
+            window_seconds
+            if window_seconds is not None
+            else (settings.auth_rate_limit_window_seconds if settings else self.window_seconds)
+        )
         cap = settings.auth_rate_limit_max_buckets if settings else self.max_buckets
 
         now = time.monotonic()

@@ -4,15 +4,30 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.audit.schemas import AuditEventListResponse, AuditEventResponse
+from app.audit.assistant import AuditAssistantService
+from app.audit.schemas import (
+    AuditAssistantQueryRequest,
+    AuditAssistantQueryResponse,
+    AuditAssistantSuggestionsResponse,
+    AuditEventListResponse,
+    AuditEventResponse,
+)
 from app.audit.service import AuditService
-from app.core.dependencies import OrgContext, get_db, require_permission
+from app.core.config import Settings, get_settings
+from app.core.dependencies import (
+    OrgContext,
+    get_db,
+    require_permission,
+    require_permission_detached,
+)
+from app.core.rate_limit import SlidingWindowRateLimiter
 from app.organizations.permissions import Permission
 
 router = APIRouter(prefix="/audit", tags=["audit"])
+audit_assistant_rate_limiter = SlidingWindowRateLimiter(max_requests=15, window_seconds=60)
 
 
 @dataclass(frozen=True)
@@ -135,4 +150,38 @@ async def list_personal_activity(
         limit=filters.limit,
         offset=filters.offset,
         visibility_scope=AuditService.visibility_scope_for_role(role),
+    )
+
+
+@router.get("/assistant/suggestions", response_model=AuditAssistantSuggestionsResponse)
+async def get_audit_assistant_suggestions(
+    _ctx: OrgContext = Depends(require_permission_detached(Permission.AUDIT_READ)),
+    settings: Settings = Depends(get_settings),
+) -> AuditAssistantSuggestionsResponse:
+    """Return safe factual prompt chips, capabilities, and public provider status (Admin-only)."""
+    return AuditAssistantService.get_suggestions(settings)
+
+
+@router.post("/assistant/query", response_model=AuditAssistantQueryResponse)
+async def query_audit_assistant(
+    payload: AuditAssistantQueryRequest,
+    request: Request,
+    ctx: OrgContext = Depends(require_permission_detached(Permission.AUDIT_READ)),
+    settings: Settings = Depends(get_settings),
+) -> AuditAssistantQueryResponse:
+    """Run constrained two-stage AI audit query under Admin RBAC, tenant RLS, and lease safety."""
+    audit_assistant_rate_limiter.check(
+        f"audit_asst:{ctx.organization.id}:{ctx.user.id}",
+        settings=settings,
+        max_requests=settings.audit_assistant_rate_limit_max_requests,
+        window_seconds=settings.audit_assistant_rate_limit_window_seconds,
+    )
+    session_factory = request.app.state.db.session_factory
+    return await AuditAssistantService.answer_question(
+        session_factory,
+        organization_id=ctx.organization.id,
+        expected_generation=ctx.organization.lifecycle_generation,
+        actor=ctx.user,
+        payload=payload,
+        settings=settings,
     )

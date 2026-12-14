@@ -202,10 +202,10 @@ class AuditQueryIntent(BaseModel):
 
     @model_validator(mode="after")
     def _validate_assistant_opt_in_and_dates(self) -> "AuditQueryIntent":
-        if self.include_assistant_usage and not any(
+        targets_assistant_usage = any(
             a in {"audit", "audit.assistant_queried"} for a in self.actions
-        ):
-            self.include_assistant_usage = False
+        )
+        self.include_assistant_usage = targets_assistant_usage
         if (
             self.date_from is not None
             and self.date_to is not None
@@ -333,3 +333,28 @@ class AuditAssistantQueryResponse(BaseModel):
     ambiguous_actors: list[str] = Field(default_factory=list)
     events: list[AuditEventResponse] = Field(default_factory=list)
     provider_metadata: AuditAssistantProviderMetadata
+
+
+class AuditAssistantPromptSuggestion(BaseModel):
+    label: str
+    question: str
+    category: str
+
+
+class AuditAssistantCapabilities(BaseModel):
+    actions: list[str]
+    resource_types: list[str]
+    max_question_length: int = 500
+    max_history_turns: int = 3
+    max_results_per_query: int = 50
+    max_lookback_days: int
+    read_only: bool = True
+
+
+class AuditAssistantSuggestionsResponse(BaseModel):
+    suggestions: list[AuditAssistantPromptSuggestion]
+    capabilities: AuditAssistantCapabilities
+    external_ai_enabled: bool
+    provider_mode: Literal["local_deterministic", "local_ollama", "external_cloud"]
+    provider_label: str
+    model_label: str
