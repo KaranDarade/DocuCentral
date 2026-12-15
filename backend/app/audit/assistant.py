@@ -8,12 +8,13 @@ import ipaddress
 import json
 import re
 import socket
+import threading
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 from uuid import UUID
 
 import httpx
@@ -25,8 +26,9 @@ from app.ai.providers import (
     AIProvider,
     AIProviderError,
     DeterministicAIProvider,
+    GeminiAIProvider,
     OllamaAIProvider,
-    get_ai_provider,
+    OpenAIProvider,
 )
 from app.audit.schemas import (
     ALLOWED_AUDIT_ACTION_PREFIXES,
@@ -114,6 +116,17 @@ class AssistantProviderDecision:
 
 
 @dataclass(frozen=True)
+class AssistantProviderDescriptor:
+    """Lightweight provider configuration summary computed without network DNS calls."""
+
+    provider_name: str
+    model_name: str
+    external_ai_enabled: bool
+    mode: Literal["local_deterministic", "local_ollama", "external_cloud"]
+    blocked_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class PseudonymizedAuditContext:
     """Server-side alias maps ensuring DB UUIDs and PII never leave the server to LLMs."""
 
@@ -126,11 +139,31 @@ class PseudonymizedAuditContext:
     digest_payload: dict[str, Any]
 
 
+_DNS_HARD_MAX_CONCURRENCY = 16
+_DNS_SLOT_LOCK = threading.Lock()
+_dns_inflight_threads = 0
+_dns_resolver_shutdown = False
+
+
+def shutdown_dns_resolver() -> None:
+    """Mark DNS resolver closed cleanly (blocked OS calls remain capped daemon workers)."""
+    global _dns_resolver_shutdown
+    with _DNS_SLOT_LOCK:
+        _dns_resolver_shutdown = True
+
+
 def _unwrap_ip(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     ip_obj = ipaddress.ip_address(ip_str)
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         return ip_obj.ipv4_mapped
     return ip_obj
+
+
+def _parse_literal_ip(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return _unwrap_ip(hostname.strip("[]"))
+    except ValueError:
+        return None
 
 
 def _is_forbidden_network_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -142,11 +175,9 @@ def _is_forbidden_network_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Addre
 
 
 def _resolve_tcp_ips(hostname: str, port: int) -> tuple[str, ...]:
-    try:
-        literal_ip = _unwrap_ip(hostname.strip("[]"))
+    literal_ip = _parse_literal_ip(hostname)
+    if literal_ip is not None:
         return (str(literal_ip),)
-    except ValueError:
-        pass
 
     addr_infos = socket.getaddrinfo(hostname, port, proto=socket.IPPROTO_TCP)
     seen: list[str] = []
@@ -163,6 +194,100 @@ def _resolve_tcp_ips(hostname: str, port: int) -> tuple[str, ...]:
     return tuple(seen)
 
 
+async def _resolve_tcp_ips_async(
+    hostname: str,
+    port: int,
+    *,
+    timeout_seconds: float,
+    max_concurrency: int,
+    allow_external_ai: bool,
+) -> tuple[str, ...]:
+    """Resolve hostname off the asyncio event loop with bounded timeout & concurrency.
+
+    Uses explicitly slot-bounded ``daemon=True`` worker threads (max 16 hard cap) instead
+    of ``concurrent.futures.ThreadPoolExecutor`` so blocked OS ``getaddrinfo()`` lookups do
+    not stall interpreter shutdown via ``_python_exit`` while still preventing unbounded
+    background thread accumulation.
+    """
+    literal_ip = _parse_literal_ip(hostname)
+    if literal_ip is not None:
+        return (str(literal_ip),)
+
+    global _dns_inflight_threads
+    effective_cap = max(1, min(max_concurrency, _DNS_HARD_MAX_CONCURRENCY))
+    with _DNS_SLOT_LOCK:
+        if _dns_resolver_shutdown:
+            raise AuditAssistantPrivacyError(
+                f"DNS resolver shut down for Ollama hostname {hostname!r} under fail-closed policy."
+            )
+        if _dns_inflight_threads >= effective_cap:
+            raise AuditAssistantPrivacyError(
+                f"DNS resolution capacity exceeded for Ollama hostname {hostname!r} "
+                "under fail-closed policy."
+            )
+        _dns_inflight_threads += 1
+
+    slot_state = {"released": False}
+
+    def _release_slot_once() -> None:
+        global _dns_inflight_threads
+        with _DNS_SLOT_LOCK:
+            if not slot_state["released"]:
+                slot_state["released"] = True
+                _dns_inflight_threads = max(0, _dns_inflight_threads - 1)
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[tuple[str, ...]] = loop.create_future()
+
+    def _finish_ok(ips: tuple[str, ...]) -> None:
+        if not fut.done():
+            fut.set_result(ips)
+
+    def _finish_err(exc: BaseException) -> None:
+        if not fut.done():
+            fut.set_exception(exc)
+
+    def _run_resolve() -> None:
+        try:
+            ips = _resolve_tcp_ips(hostname, port)
+        except BaseException as exc:
+            _release_slot_once()
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_finish_err, exc)
+            return
+        _release_slot_once()
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_finish_ok, ips)
+
+    worker = threading.Thread(
+        target=_run_resolve,
+        name="audit-assistant-dns",
+        daemon=True,
+    )
+    try:
+        worker.start()
+    except Exception as exc:
+        _release_slot_once()
+        raise AuditAssistantPrivacyError(
+            f"DNS resolver unavailable for Ollama hostname {hostname!r} under fail-closed policy."
+        ) from exc
+
+    try:
+        return await asyncio.wait_for(fut, timeout=timeout_seconds)
+    except TimeoutError as exc:
+        raise AuditAssistantPrivacyError(
+            f"DNS resolution timed out for Ollama hostname {hostname!r} under fail-closed policy."
+        ) from exc
+    except OSError as exc:
+        if not allow_external_ai:
+            raise AuditAssistantPrivacyError(
+                f"Unable to resolve Ollama hostname {hostname!r} under fail-closed local policy."
+            ) from exc
+        raise AuditAssistantPrivacyError(
+            f"Unable to resolve Ollama hostname {hostname!r}."
+        ) from exc
+
+
 def _format_pinned_authority(ip_str: str, scheme: str, port: int | None) -> str:
     ip_obj = ipaddress.ip_address(ip_str)
     host_part = f"[{ip_obj}]" if ip_obj.version == 6 else str(ip_obj)
@@ -172,14 +297,19 @@ def _format_pinned_authority(ip_str: str, scheme: str, port: int | None) -> str:
     return host_part
 
 
-def validate_and_classify_ollama_endpoint(
+def _parse_ollama_url_and_trust_config(
     base_url: str,
     *,
     trusted_hosts: Sequence[str] = (),
     trusted_cidrs: Sequence[str] = (),
-    allow_external_ai: bool = False,
-) -> OllamaEndpointTrustResult:
-    """Validate Ollama URL, resolve DNS, reject IMDS/rebinding hazards, and classify trust."""
+) -> tuple[
+    str,
+    ParseResult,
+    str,
+    int,
+    set[str],
+    list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+]:
     cleaned_url = base_url.strip().rstrip("/")
     parsed = urlparse(cleaned_url)
     scheme = parsed.scheme.lower()
@@ -194,28 +324,8 @@ def validate_and_classify_ollama_endpoint(
 
     hostname = parsed.hostname.lower()
     port = parsed.port or (443 if scheme == "https" else 80)
-
-    try:
-        resolved_ips = _resolve_tcp_ips(hostname, port)
-    except OSError as exc:
-        if not allow_external_ai:
-            raise AuditAssistantPrivacyError(
-                f"Unable to resolve Ollama hostname {hostname!r} under fail-closed local policy."
-            ) from exc
-        raise AuditAssistantPrivacyError(
-            f"Unable to resolve Ollama hostname {hostname!r}."
-        ) from exc
-
-    parsed_ips = [_unwrap_ip(ip) for ip in resolved_ips]
-    if any(_is_forbidden_network_ip(ip_obj) for ip_obj in parsed_ips):
-        raise AuditAssistantPrivacyError(
-            f"Ollama endpoint {hostname!r} resolved to a blocked link-local, multicast, "
-            "reserved, or unspecified address."
-        )
-
-    all_loopback = all(ip_obj.is_loopback for ip_obj in parsed_ips)
     normalized_hosts = {h.strip().lower() for h in trusted_hosts if h and h.strip()}
-    parsed_cidrs = []
+    parsed_cidrs: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     for raw_cidr in trusted_cidrs:
         c = raw_cidr.strip()
         if not c:
@@ -227,6 +337,28 @@ def validate_and_classify_ollama_endpoint(
             )
         parsed_cidrs.append(net)
 
+    return cleaned_url, parsed, hostname, port, normalized_hosts, parsed_cidrs
+
+
+def _classify_ollama_resolved_ips(
+    *,
+    cleaned_url: str,
+    parsed: ParseResult,
+    hostname: str,
+    resolved_ips: tuple[str, ...],
+    normalized_hosts: set[str],
+    parsed_cidrs: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+    allow_external_ai: bool,
+) -> OllamaEndpointTrustResult:
+    scheme = parsed.scheme.lower()
+    parsed_ips = [_unwrap_ip(ip) for ip in resolved_ips]
+    if any(_is_forbidden_network_ip(ip_obj) for ip_obj in parsed_ips):
+        raise AuditAssistantPrivacyError(
+            f"Ollama endpoint {hostname!r} resolved to a blocked link-local, multicast, "
+            "reserved, or unspecified address."
+        )
+
+    all_loopback = all(ip_obj.is_loopback for ip_obj in parsed_ips)
     host_explicitly_trusted = hostname in normalized_hosts
     all_in_trusted_cidrs = bool(parsed_cidrs) and all(
         any(ip_obj.version == net.version and ip_obj in net for net in parsed_cidrs)
@@ -251,6 +383,7 @@ def validate_and_classify_ollama_endpoint(
     base_path = parsed.path.rstrip("/")
     pinned_url = f"{scheme}://{pinned_authority}{base_path}"
 
+    assert parsed.hostname is not None
     default_port = 443 if scheme == "https" else 80
     header_host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
     host_header = (
@@ -259,11 +392,7 @@ def validate_and_classify_ollama_endpoint(
         else f"{header_host}:{parsed.port}"
     )
 
-    try:
-        ipaddress.ip_address(hostname.strip("[]"))
-        sni_hostname: str | None = None
-    except ValueError:
-        sni_hostname = hostname
+    sni_hostname: str | None = None if _parse_literal_ip(hostname) is not None else hostname
 
     return OllamaEndpointTrustResult(
         is_local_trusted=is_local_trusted,
@@ -275,6 +404,78 @@ def validate_and_classify_ollama_endpoint(
         sni_hostname=sni_hostname,
         resolved_ips=resolved_ips,
         pinned_ip=pinned_ip,
+    )
+
+
+def validate_and_classify_ollama_endpoint(
+    base_url: str,
+    *,
+    trusted_hosts: Sequence[str] = (),
+    trusted_cidrs: Sequence[str] = (),
+    allow_external_ai: bool = False,
+) -> OllamaEndpointTrustResult:
+    """Validate Ollama URL, resolve DNS synchronously, and classify trust (sync tests/helpers)."""
+    cleaned_url, parsed, hostname, port, normalized_hosts, parsed_cidrs = (
+        _parse_ollama_url_and_trust_config(
+            base_url,
+            trusted_hosts=trusted_hosts,
+            trusted_cidrs=trusted_cidrs,
+        )
+    )
+    try:
+        resolved_ips = _resolve_tcp_ips(hostname, port)
+    except OSError as exc:
+        if not allow_external_ai:
+            raise AuditAssistantPrivacyError(
+                f"Unable to resolve Ollama hostname {hostname!r} under fail-closed local policy."
+            ) from exc
+        raise AuditAssistantPrivacyError(
+            f"Unable to resolve Ollama hostname {hostname!r}."
+        ) from exc
+
+    return _classify_ollama_resolved_ips(
+        cleaned_url=cleaned_url,
+        parsed=parsed,
+        hostname=hostname,
+        resolved_ips=resolved_ips,
+        normalized_hosts=normalized_hosts,
+        parsed_cidrs=parsed_cidrs,
+        allow_external_ai=allow_external_ai,
+    )
+
+
+async def validate_and_classify_ollama_endpoint_async(
+    base_url: str,
+    *,
+    trusted_hosts: Sequence[str] = (),
+    trusted_cidrs: Sequence[str] = (),
+    allow_external_ai: bool = False,
+    dns_timeout_seconds: float = 3.0,
+    dns_max_concurrency: int = 8,
+) -> OllamaEndpointTrustResult:
+    """Validate Ollama URL and resolve DNS off the asyncio event loop with bounded concurrency."""
+    cleaned_url, parsed, hostname, port, normalized_hosts, parsed_cidrs = (
+        _parse_ollama_url_and_trust_config(
+            base_url,
+            trusted_hosts=trusted_hosts,
+            trusted_cidrs=trusted_cidrs,
+        )
+    )
+    resolved_ips = await _resolve_tcp_ips_async(
+        hostname,
+        port,
+        timeout_seconds=dns_timeout_seconds,
+        max_concurrency=dns_max_concurrency,
+        allow_external_ai=allow_external_ai,
+    )
+    return _classify_ollama_resolved_ips(
+        cleaned_url=cleaned_url,
+        parsed=parsed,
+        hostname=hostname,
+        resolved_ips=resolved_ips,
+        normalized_hosts=normalized_hosts,
+        parsed_cidrs=parsed_cidrs,
+        allow_external_ai=allow_external_ai,
     )
 
 
@@ -323,91 +524,259 @@ def build_pinned_ollama_async_client(
     )
 
 
-def resolve_assistant_provider(settings: Settings) -> AssistantProviderDecision:
-    """Resolve the AIProvider permitted for the Phase 3 Audit Assistant (fail-closed default)."""
-    chat_kind = settings.ai_provider.lower().strip()
+def _deterministic_fallback_decision(
+    settings: Settings, *, blocked_reason: str | None = None
+) -> AssistantProviderDecision:
+    det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
+    return AssistantProviderDecision(
+        provider=det,
+        provider_name=det.provider_name,
+        model_name=det.model_name,
+        external_ai_enabled=False,
+        mode="local_deterministic",
+        blocked_reason=blocked_reason,
+    )
+
+
+def _decision_for_non_ollama(chat_kind: str, settings: Settings) -> AssistantProviderDecision:
     if chat_kind == "deterministic":
-        det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
-        return AssistantProviderDecision(
-            provider=det,
-            provider_name=det.provider_name,
-            model_name=det.model_name,
-            external_ai_enabled=False,
-            mode="local_deterministic",
-        )
-
-    if chat_kind == "ollama":
-        try:
-            trust = validate_and_classify_ollama_endpoint(
-                settings.ollama_base_url,
-                trusted_hosts=settings.audit_assistant_trusted_ollama_hosts,
-                trusted_cidrs=settings.audit_assistant_trusted_ollama_cidrs,
-                allow_external_ai=settings.audit_assistant_allow_external_ai,
-            )
-        except AuditAssistantPrivacyError as exc:
-            det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
-            return AssistantProviderDecision(
-                provider=det,
-                provider_name=det.provider_name,
-                model_name=det.model_name,
-                external_ai_enabled=False,
-                mode="local_deterministic",
-                blocked_reason=str(exc),
-            )
-
-        if not trust.is_permitted:
-            det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
-            return AssistantProviderDecision(
-                provider=det,
-                provider_name=det.provider_name,
-                model_name=det.model_name,
-                external_ai_enabled=False,
-                mode="local_deterministic",
-                ollama_trust=trust,
-                blocked_reason=trust.reason,
-            )
-
-        ollama_provider = OllamaAIProvider(
-            base_url=trust.pinned_url,
-            chat_model=settings.ollama_chat_model,
-            embed_model=settings.ollama_embed_model,
-            embed_dim=settings.rag_embedding_dim,
-            http_client_factory=lambda _t: build_pinned_ollama_async_client(
-                trust, timeout=settings.audit_assistant_timeout_seconds
-            ),
-        )
-        return AssistantProviderDecision(
-            provider=ollama_provider,
-            provider_name=ollama_provider.provider_name,
-            model_name=ollama_provider.model_name,
-            external_ai_enabled=not trust.is_local_trusted,
-            mode="local_ollama" if trust.is_local_trusted else "external_cloud",
-            ollama_trust=trust,
-        )
+        return _deterministic_fallback_decision(settings)
 
     # Cloud providers ("gemini" / "openai") require explicit AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI=true
     if not settings.audit_assistant_allow_external_ai:
-        det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
-        return AssistantProviderDecision(
-            provider=det,
-            provider_name=det.provider_name,
-            model_name=det.model_name,
-            external_ai_enabled=False,
-            mode="local_deterministic",
+        return _deterministic_fallback_decision(
+            settings,
             blocked_reason=(
                 f"External cloud AI provider {chat_kind!r} is disabled because "
                 "AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI=false."
             ),
         )
 
-    configured = get_ai_provider(settings)
+    if chat_kind == "gemini" and settings.gemini_api_key:
+        provider: AIProvider = GeminiAIProvider(
+            api_key=settings.gemini_api_key,
+            chat_model=settings.gemini_chat_model,
+            embed_model=settings.gemini_embed_model,
+            embed_dim=settings.rag_embedding_dim,
+            timeout_seconds=settings.audit_assistant_timeout_seconds,
+            trust_env=settings.ai_cloud_trust_env,
+            max_response_bytes=settings.ai_json_max_response_bytes,
+        )
+    elif chat_kind == "openai" and settings.openai_api_key:
+        provider = OpenAIProvider(
+            api_key=settings.openai_api_key,
+            chat_model=settings.openai_chat_model,
+            embed_model=settings.openai_embed_model,
+            embed_dim=settings.rag_embedding_dim,
+            timeout_seconds=settings.audit_assistant_timeout_seconds,
+            trust_env=settings.ai_cloud_trust_env,
+            max_response_bytes=settings.ai_json_max_response_bytes,
+        )
+    else:
+        return _deterministic_fallback_decision(
+            settings,
+            blocked_reason=f"Provider {chat_kind!r} lacks required configuration credentials.",
+        )
+
     return AssistantProviderDecision(
-        provider=configured,
-        provider_name=configured.provider_name,
-        model_name=configured.model_name,
+        provider=provider,
+        provider_name=provider.provider_name,
+        model_name=provider.model_name,
         external_ai_enabled=True,
         mode="external_cloud",
     )
+
+
+def _decision_for_ollama_trust(
+    trust: OllamaEndpointTrustResult, settings: Settings
+) -> AssistantProviderDecision:
+    if not trust.is_permitted:
+        det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
+        return AssistantProviderDecision(
+            provider=det,
+            provider_name=det.provider_name,
+            model_name=det.model_name,
+            external_ai_enabled=False,
+            mode="local_deterministic",
+            ollama_trust=trust,
+            blocked_reason=trust.reason,
+        )
+
+    ollama_provider = OllamaAIProvider(
+        base_url=trust.pinned_url,
+        chat_model=settings.ollama_chat_model,
+        embed_model=settings.ollama_embed_model,
+        embed_dim=settings.rag_embedding_dim,
+        timeout_seconds=settings.audit_assistant_timeout_seconds,
+        max_response_bytes=settings.ai_json_max_response_bytes,
+        http_client_factory=lambda t: build_pinned_ollama_async_client(trust, timeout=t),
+    )
+    return AssistantProviderDecision(
+        provider=ollama_provider,
+        provider_name=ollama_provider.provider_name,
+        model_name=ollama_provider.model_name,
+        external_ai_enabled=not trust.is_local_trusted,
+        mode="local_ollama" if trust.is_local_trusted else "external_cloud",
+        ollama_trust=trust,
+    )
+
+
+def describe_assistant_provider(settings: Settings) -> AssistantProviderDescriptor:
+    """Return provider mode & labels without triggering DNS lookups (safe for GET /suggestions)."""
+    chat_kind = settings.ai_provider.lower().strip()
+    if chat_kind != "ollama":
+        if chat_kind == "deterministic" or not settings.audit_assistant_allow_external_ai:
+            det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
+            reason = (
+                None
+                if chat_kind == "deterministic"
+                else (
+                    f"External cloud AI provider {chat_kind!r} is disabled because "
+                    "AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI=false."
+                )
+            )
+            return AssistantProviderDescriptor(
+                provider_name=det.provider_name,
+                model_name=det.model_name,
+                external_ai_enabled=False,
+                mode="local_deterministic",
+                blocked_reason=reason,
+            )
+        model_name = (
+            settings.gemini_chat_model if chat_kind == "gemini" else settings.openai_chat_model
+        )
+        return AssistantProviderDescriptor(
+            provider_name=chat_kind,
+            model_name=model_name,
+            external_ai_enabled=True,
+            mode="external_cloud",
+        )
+
+    try:
+        cleaned_url, parsed, hostname, _port, normalized_hosts, parsed_cidrs = (
+            _parse_ollama_url_and_trust_config(
+                settings.ollama_base_url,
+                trusted_hosts=settings.audit_assistant_trusted_ollama_hosts,
+                trusted_cidrs=settings.audit_assistant_trusted_ollama_cidrs,
+            )
+        )
+    except AuditAssistantPrivacyError as exc:
+        det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
+        return AssistantProviderDescriptor(
+            provider_name=det.provider_name,
+            model_name=det.model_name,
+            external_ai_enabled=False,
+            mode="local_deterministic",
+            blocked_reason=str(exc),
+        )
+
+    literal_ip = _parse_literal_ip(hostname)
+    if literal_ip is not None:
+        try:
+            trust = _classify_ollama_resolved_ips(
+                cleaned_url=cleaned_url,
+                parsed=parsed,
+                hostname=hostname,
+                resolved_ips=(str(literal_ip),),
+                normalized_hosts=normalized_hosts,
+                parsed_cidrs=parsed_cidrs,
+                allow_external_ai=settings.audit_assistant_allow_external_ai,
+            )
+        except AuditAssistantPrivacyError as exc:
+            det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
+            return AssistantProviderDescriptor(
+                provider_name=det.provider_name,
+                model_name=det.model_name,
+                external_ai_enabled=False,
+                mode="local_deterministic",
+                blocked_reason=str(exc),
+            )
+        if not trust.is_permitted:
+            det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
+            return AssistantProviderDescriptor(
+                provider_name=det.provider_name,
+                model_name=det.model_name,
+                external_ai_enabled=False,
+                mode="local_deterministic",
+                blocked_reason=trust.reason,
+            )
+        return AssistantProviderDescriptor(
+            provider_name="ollama",
+            model_name=settings.ollama_chat_model,
+            external_ai_enabled=not trust.is_local_trusted,
+            mode="local_ollama" if trust.is_local_trusted else "external_cloud",
+        )
+
+    # Domain hostname: avoid network DNS during suggestions metadata lookup; live query time
+    # performs bounded DNS resolution, IP pinning, and CIDR enforcement.
+    static_local_candidate = hostname in {"localhost", "localhost."} or (
+        hostname in normalized_hosts and bool(parsed_cidrs)
+    )
+    if static_local_candidate:
+        return AssistantProviderDescriptor(
+            provider_name="ollama",
+            model_name=settings.ollama_chat_model,
+            external_ai_enabled=False,
+            mode="local_ollama",
+        )
+    if settings.audit_assistant_allow_external_ai:
+        return AssistantProviderDescriptor(
+            provider_name="ollama",
+            model_name=settings.ollama_chat_model,
+            external_ai_enabled=True,
+            mode="external_cloud",
+        )
+    det = DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
+    return AssistantProviderDescriptor(
+        provider_name=det.provider_name,
+        model_name=det.model_name,
+        external_ai_enabled=False,
+        mode="local_deterministic",
+        blocked_reason=(
+            f"Non-loopback Ollama endpoint {hostname!r} lacks explicit hostname + CIDR trust "
+            "configuration and is disabled while AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI=false."
+        ),
+    )
+
+
+def resolve_assistant_provider(settings: Settings) -> AssistantProviderDecision:
+    """Resolve the AIProvider synchronously for unit helpers (sync DNS for Ollama)."""
+    chat_kind = settings.ai_provider.lower().strip()
+    if chat_kind != "ollama":
+        return _decision_for_non_ollama(chat_kind, settings)
+
+    try:
+        trust = validate_and_classify_ollama_endpoint(
+            settings.ollama_base_url,
+            trusted_hosts=settings.audit_assistant_trusted_ollama_hosts,
+            trusted_cidrs=settings.audit_assistant_trusted_ollama_cidrs,
+            allow_external_ai=settings.audit_assistant_allow_external_ai,
+        )
+    except AuditAssistantPrivacyError as exc:
+        return _deterministic_fallback_decision(settings, blocked_reason=str(exc))
+
+    return _decision_for_ollama_trust(trust, settings)
+
+
+async def resolve_assistant_provider_async(settings: Settings) -> AssistantProviderDecision:
+    """Resolve the AIProvider for live requests without blocking the asyncio event loop."""
+    chat_kind = settings.ai_provider.lower().strip()
+    if chat_kind != "ollama":
+        return _decision_for_non_ollama(chat_kind, settings)
+
+    try:
+        trust = await validate_and_classify_ollama_endpoint_async(
+            settings.ollama_base_url,
+            trusted_hosts=settings.audit_assistant_trusted_ollama_hosts,
+            trusted_cidrs=settings.audit_assistant_trusted_ollama_cidrs,
+            allow_external_ai=settings.audit_assistant_allow_external_ai,
+            dns_timeout_seconds=settings.audit_assistant_dns_timeout_seconds,
+            dns_max_concurrency=settings.audit_assistant_dns_max_concurrency,
+        )
+    except AuditAssistantPrivacyError as exc:
+        return _deterministic_fallback_decision(settings, blocked_reason=str(exc))
+
+    return _decision_for_ollama_trust(trust, settings)
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -973,7 +1342,7 @@ class AuditAssistantService:
     @staticmethod
     def get_suggestions(settings: Settings) -> AuditAssistantSuggestionsResponse:
         """Return safe prompt chips, capabilities, and non-secret provider metadata."""
-        decision = resolve_assistant_provider(settings)
+        descriptor = describe_assistant_provider(settings)
         return AuditAssistantSuggestionsResponse(
             suggestions=list(_FACTUAL_SUGGESTIONS),
             capabilities=AuditAssistantCapabilities(
@@ -985,10 +1354,10 @@ class AuditAssistantService:
                 max_lookback_days=settings.audit_assistant_max_lookback_days,
                 read_only=True,
             ),
-            external_ai_enabled=decision.external_ai_enabled,
-            provider_mode=decision.mode,
-            provider_label=decision.provider_name,
-            model_label=decision.model_name,
+            external_ai_enabled=descriptor.external_ai_enabled,
+            provider_mode=descriptor.mode,
+            provider_label=descriptor.provider_name,
+            model_label=descriptor.model_name,
         )
 
     @staticmethod
@@ -1004,7 +1373,7 @@ class AuditAssistantService:
         now: datetime | None = None,
     ) -> AuditAssistantQueryResponse:
         """Execute two-stage constrained audit query under dedicated execution lease."""
-        decision = resolve_assistant_provider(settings)
+        decision = await resolve_assistant_provider_async(settings)
         effective_ttl = (
             lease_ttl_seconds
             if lease_ttl_seconds is not None

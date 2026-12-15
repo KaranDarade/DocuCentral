@@ -133,6 +133,8 @@ class Settings(BaseSettings):
     extraction_review_confidence_threshold: float = 0.80
     rag_embedding_dim: int = 768
     webhook_allow_private_ips: bool = False
+    ai_json_max_response_bytes: int = 262_144
+    ai_cloud_trust_env: bool = True
 
     # Phase 3: AI Audit Assistant (fail-closed defaults; external AI opt-in only)
     audit_assistant_allow_external_ai: bool = False
@@ -141,6 +143,8 @@ class Settings(BaseSettings):
     audit_assistant_rate_limit_max_requests: int = 15
     audit_assistant_rate_limit_window_seconds: int = 60
     audit_assistant_timeout_seconds: float = 45.0
+    audit_assistant_dns_timeout_seconds: float = 3.0
+    audit_assistant_dns_max_concurrency: int = 8
     audit_assistant_max_lookback_days: int = 365
     audit_assistant_hard_max_lookback_days: int = 730
 
@@ -337,6 +341,12 @@ class Settings(BaseSettings):
             raise ValueError("AUDIT_ASSISTANT_RATE_LIMIT_WINDOW_SECONDS must be at least 1.")
         if self.audit_assistant_timeout_seconds < 1.0:
             raise ValueError("AUDIT_ASSISTANT_TIMEOUT_SECONDS must be at least 1.0.")
+        if self.audit_assistant_dns_timeout_seconds <= 0.0:
+            raise ValueError("AUDIT_ASSISTANT_DNS_TIMEOUT_SECONDS must be > 0.")
+        if self.audit_assistant_dns_max_concurrency < 1:
+            raise ValueError("AUDIT_ASSISTANT_DNS_MAX_CONCURRENCY must be at least 1.")
+        if self.ai_json_max_response_bytes < 1024 or self.ai_json_max_response_bytes > 10_485_760:
+            raise ValueError("AI_JSON_MAX_RESPONSE_BYTES must be between 1024 and 10485760 bytes.")
         if self.audit_assistant_max_lookback_days < 1:
             raise ValueError("AUDIT_ASSISTANT_MAX_LOOKBACK_DAYS must be at least 1.")
         if self.audit_assistant_hard_max_lookback_days < self.audit_assistant_max_lookback_days:

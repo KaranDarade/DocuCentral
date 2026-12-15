@@ -3,19 +3,40 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import socket
+import subprocess
+import sys
+import threading
+import time
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.ai.providers import AIGenerationResult, GeminiAIProvider, OllamaAIProvider
-from app.audit.assistant import AuditAssistantService
+from app.ai.providers import (
+    DEFAULT_MAX_AI_JSON_RESPONSE_BYTES,
+    AIGenerationResult,
+    AIProviderError,
+    GeminiAIProvider,
+    OllamaAIProvider,
+    OpenAIProvider,
+)
+from app.audit.assistant import (
+    AuditAssistantPrivacyError,
+    AuditAssistantService,
+    describe_assistant_provider,
+    resolve_assistant_provider_async,
+    validate_and_classify_ollama_endpoint_async,
+)
 from app.audit.models import AuditEvent
 from app.audit.schemas import AuditAssistantQueryRequest
 from app.auth.models import User
@@ -1331,3 +1352,577 @@ async def test_adversarial_concurrent_rate_limit_scoping_evidence_guards_and_sta
     )
     with pytest.raises(_AIProviderError):
         verify_and_hydrate_explanation(bogus_comp, ctx=comp_ctx, aggregates=comp_aggs)
+
+
+class _SpyTrackedByteStream(httpx.AsyncByteStream):
+    """Streaming byte source tracking chunks read and stream closure cleanly."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.chunks_yielded = 0
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            self.chunks_yielded += 1
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _make_provider_for_kind(
+    kind: str,
+    *,
+    max_response_bytes: int = 256,
+    timeout_seconds: float = 10.0,
+    trust_env: bool = False,
+) -> OllamaAIProvider | GeminiAIProvider | OpenAIProvider:
+    if kind == "ollama":
+        return OllamaAIProvider(
+            base_url="http://127.0.0.1:11434",
+            chat_model="qwen3:4b",
+            embed_model="nomic-embed-text:latest",
+            timeout_seconds=timeout_seconds,
+            max_response_bytes=max_response_bytes,
+        )
+    if kind == "gemini":
+        return GeminiAIProvider(
+            api_key="dummy-gem-key",
+            chat_model="gemini-3.1-flash-lite",
+            timeout_seconds=timeout_seconds,
+            trust_env=trust_env,
+            max_response_bytes=max_response_bytes,
+        )
+    return OpenAIProvider(
+        api_key="dummy-oai-key",
+        chat_model="gpt-4o-mini",
+        timeout_seconds=timeout_seconds,
+        trust_env=trust_env,
+        max_response_bytes=max_response_bytes,
+    )
+
+
+def _valid_provider_json(kind: str) -> bytes:
+    inner = json.dumps({"intent_type": "query_events"})
+    if kind == "ollama":
+        return json.dumps({"message": {"content": inner}, "prompt_eval_count": 3}).encode("utf-8")
+    if kind == "gemini":
+        return json.dumps(
+            {
+                "candidates": [{"content": {"parts": [{"text": inner}]}}],
+                "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2},
+            }
+        ).encode("utf-8")
+    return json.dumps(
+        {
+            "choices": [{"message": {"content": inner}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+        }
+    ).encode("utf-8")
+
+
+@pytest.mark.parametrize("kind", ["ollama", "gemini", "openai"])
+async def test_ai_providers_bounded_json_responses_and_cleanup(
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 256 KiB default + streaming response caps, gzip bombs, errors & stream close."""
+    assert DEFAULT_MAX_AI_JSON_RESPONSE_BYTES == 262_144
+
+    # Track the latest constructed AsyncClient & stream spy
+    state: dict[str, Any] = {"spy": None}
+    real_async_client = httpx.AsyncClient
+
+    def _patch_transport(transport: httpx.AsyncBaseTransport) -> None:
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            lambda *args, **kwargs: real_async_client(*args, **{**kwargs, "transport": transport}),
+        )
+
+    # 1. Valid JSON identity response succeeds cleanly across both streaming & ByteStream responses
+    valid_bytes = _valid_provider_json(kind)
+    seen_accept_encodings: list[str | None] = []
+
+    def _ok_stream_identity_handler(req: httpx.Request) -> httpx.Response:
+        seen_accept_encodings.append(req.headers.get("accept-encoding"))
+        spy = _SpyTrackedByteStream([valid_bytes])
+        state["spy"] = spy
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "identity"},
+            stream=spy,
+        )
+
+    _patch_transport(httpx.MockTransport(_ok_stream_identity_handler))
+    provider = _make_provider_for_kind(kind, max_response_bytes=4096)
+    ok_res = await provider.generate_json(system_prompt="sys", user_prompt="usr")
+    assert ok_res.data == {"intent_type": "query_events"}
+    assert seen_accept_encodings == ["identity"]
+    assert state["spy"].closed is True
+
+    _patch_transport(httpx.MockTransport(lambda _req: httpx.Response(200, content=valid_bytes)))
+    ok_mem_res = await provider.generate_json(system_prompt="sys", user_prompt="usr")
+    assert ok_mem_res.data == {"intent_type": "query_events"}
+
+    # 2. Oversized Content-Length rejects upfront without consuming stream chunks & closes stream
+    def _cl_handler(_req: httpx.Request) -> httpx.Response:
+        spy = _SpyTrackedByteStream([b'{"a":', b'"huge"}'])
+        state["spy"] = spy
+        return httpx.Response(200, headers={"Content-Length": "999999"}, stream=spy)
+
+    _patch_transport(httpx.MockTransport(_cl_handler))
+    small_cap = _make_provider_for_kind(kind, max_response_bytes=256)
+    with pytest.raises(AIProviderError, match="Content-Length exceeded maximum allowed 256 bytes"):
+        await small_cap.generate_json(system_prompt="sys", user_prompt="usr")
+    assert state["spy"].chunks_yielded == 0
+    assert state["spy"].closed is True
+
+    # 2b. Malformed or negative Content-Length rejected upfront with 0 chunks read & stream closed
+    for bad_cl in ("not-an-integer", "-5"):
+
+        def _bad_cl_handler(_req: httpx.Request, cl: str = bad_cl) -> httpx.Response:
+            spy = _SpyTrackedByteStream([b'{"a":1}'])
+            state["spy"] = spy
+            return httpx.Response(200, headers={"Content-Length": cl}, stream=spy)
+
+        _patch_transport(httpx.MockTransport(_bad_cl_handler))
+        with pytest.raises(AIProviderError, match="Content-Length"):
+            await small_cap.generate_json(system_prompt="sys", user_prompt="usr")
+        assert state["spy"].chunks_yielded == 0
+        assert state["spy"].closed is True
+
+    # 3. Missing Content-Length + chunked stream exceeding limit stops mid-stream & closes stream
+    def _chunked_over_handler(_req: httpx.Request) -> httpx.Response:
+        chunks = [b"a" * 100, b"b" * 100, b"c" * 100, b"SECRET_TAIL_NEVER_READ"]
+        spy = _SpyTrackedByteStream(chunks)
+        state["spy"] = spy
+        return httpx.Response(200, stream=spy)
+
+    _patch_transport(httpx.MockTransport(_chunked_over_handler))
+    with pytest.raises(AIProviderError, match="exceeded maximum allowed 256 bytes") as exc_info:
+        await small_cap.generate_json(system_prompt="sys", user_prompt="usr")
+    assert "SECRET_TAIL_NEVER_READ" not in str(exc_info.value)
+    assert state["spy"].chunks_yielded == 3
+    assert state["spy"].closed is True
+
+    # 4a. Misleading small Content-Length (16 bytes declared, 400 bytes streamed) still caught
+    def _misleading_cl_handler(_req: httpx.Request) -> httpx.Response:
+        spy = _SpyTrackedByteStream([b"x" * 150, b"y" * 150])
+        state["spy"] = spy
+        return httpx.Response(200, headers={"Content-Length": "16"}, stream=spy)
+
+    _patch_transport(httpx.MockTransport(_misleading_cl_handler))
+    with pytest.raises(AIProviderError, match="exceeded maximum allowed 256 bytes"):
+        await small_cap.generate_json(system_prompt="sys", user_prompt="usr")
+    assert state["spy"].closed is True
+
+    # 4b. Unexpected Content-Encoding (gzip/br/zstd) rejected upfront before reading/decompressing
+    bomb_plain = json.dumps({"pad": "Z" * 4096}).encode("utf-8")
+    bomb_gz = gzip.compress(bomb_plain)
+    assert len(bomb_gz) < 256
+    for enc, payload_bytes in (
+        ("gzip", bomb_gz),
+        ("br", b"\xce\x80\x00\x00"),
+        ("zstd", b"\x28\xb5\x2f\xfd"),
+    ):
+
+        def _encoded_handler(
+            _req: httpx.Request, enc_hdr: str = enc, data: bytes = payload_bytes
+        ) -> httpx.Response:
+            spy = _SpyTrackedByteStream([data])
+            state["spy"] = spy
+            return httpx.Response(
+                200,
+                headers={"Content-Encoding": enc_hdr, "Content-Length": str(len(data))},
+                stream=spy,
+            )
+
+        _patch_transport(httpx.MockTransport(_encoded_handler))
+        with pytest.raises(AIProviderError, match="unsupported Content-Encoding"):
+            await small_cap.generate_json(system_prompt="sys", user_prompt="usr")
+        assert state["spy"].chunks_yielded == 0
+        assert state["spy"].closed is True
+
+    # 5. Oversized error response (>= 400) rejects cleanly without buffering/leaking body
+    def _oversized_err_handler(_req: httpx.Request) -> httpx.Response:
+        spy = _SpyTrackedByteStream([b"ERR_SECRET_" + b"X" * 300])
+        state["spy"] = spy
+        return httpx.Response(502, stream=spy)
+
+    _patch_transport(httpx.MockTransport(_oversized_err_handler))
+    with pytest.raises(AIProviderError, match="exceeded maximum allowed 256 bytes") as err_exc:
+        await small_cap.generate_json(system_prompt="sys", user_prompt="usr")
+    assert "ERR_SECRET_" not in str(err_exc.value)
+    assert state["spy"].closed is True
+
+    # 6. Malformed JSON, non-object JSON, and invalid schema raise AIProviderError & close stream
+    for bad_body in (b"<html>502 Bad Gateway</html>", b'["not-an-object"]', b'{"unexpected": 1}'):
+
+        def _bad_stream_handler(_req: httpx.Request, b: bytes = bad_body) -> httpx.Response:
+            spy = _SpyTrackedByteStream([b])
+            state["spy"] = spy
+            return httpx.Response(200, stream=spy)
+
+        _patch_transport(httpx.MockTransport(_bad_stream_handler))
+        with pytest.raises(AIProviderError):
+            await provider.generate_json(system_prompt="sys", user_prompt="usr")
+        assert state["spy"].closed is True
+
+    # 6b. Small HTTP error response rejects with AIProviderError & closes stream
+    def _small_err_handler(_req: httpx.Request) -> httpx.Response:
+        spy = _SpyTrackedByteStream([b'{"error":"rate limited"}'])
+        state["spy"] = spy
+        return httpx.Response(429, stream=spy)
+
+    _patch_transport(httpx.MockTransport(_small_err_handler))
+    with pytest.raises(AIProviderError, match="error 429"):
+        await provider.generate_json(system_prompt="sys", user_prompt="usr")
+    assert state["spy"].closed is True
+
+    # 7. HTTP connection failures, read timeouts & mid-stream timeouts propagate and close stream
+    def _conn_err(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    _patch_transport(httpx.MockTransport(_conn_err))
+    with pytest.raises(httpx.ConnectError):
+        await provider.generate_json(system_prompt="sys", user_prompt="usr")
+
+    def _timeout_err(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out")
+
+    _patch_transport(httpx.MockTransport(_timeout_err))
+    with pytest.raises(httpx.ReadTimeout):
+        await provider.generate_json(system_prompt="sys", user_prompt="usr")
+
+    class _MidTimeoutStream(_SpyTrackedByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            self.chunks_yielded += 1
+            yield b'{"partial":'
+            raise httpx.ReadTimeout("stream stalled")
+
+    def _mid_timeout_handler(_req: httpx.Request) -> httpx.Response:
+        spy = _MidTimeoutStream([])
+        state["spy"] = spy
+        return httpx.Response(200, stream=spy)
+
+    _patch_transport(httpx.MockTransport(_mid_timeout_handler))
+    with pytest.raises(httpx.ReadTimeout):
+        await provider.generate_json(system_prompt="sys", user_prompt="usr")
+    assert state["spy"].closed is True
+
+
+async def test_assistant_suggestions_zero_dns_and_async_bounded_dns_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify /suggestions never resolves DNS, slow DNS won't block asyncio loop, and caps apply."""
+    base_cfg = get_test_settings()
+    dns_calls: list[str] = []
+
+    def _fail_dns(*args: Any, **_kwargs: Any) -> list[Any]:
+        dns_calls.append(str(args[0]))
+        raise AssertionError("GET /assistant/suggestions must NEVER trigger DNS resolution!")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fail_dns)
+
+    # 1. Domain hostname trusted candidate -> local_ollama without DNS
+    trusted_cfg = base_cfg.model_copy(
+        update={
+            "ai_provider": "ollama",
+            "ollama_base_url": "https://ollama.internal:11434",
+            "audit_assistant_allow_external_ai": False,
+            "audit_assistant_trusted_ollama_hosts": ["ollama.internal"],
+            "audit_assistant_trusted_ollama_cidrs": ["172.29.0.0/16"],
+        }
+    )
+    desc_trusted = describe_assistant_provider(trusted_cfg)
+    assert desc_trusted.mode == "local_ollama"
+    assert desc_trusted.external_ai_enabled is False
+    assert desc_trusted.provider_name == "ollama"
+
+    # Domain hostname without CIDR trust & external disabled -> local_deterministic without DNS
+    blocked_cfg = base_cfg.model_copy(
+        update={
+            "ai_provider": "ollama",
+            "ollama_base_url": "https://untrusted-ollama.example.com:11434",
+            "audit_assistant_allow_external_ai": False,
+        }
+    )
+    desc_blocked = describe_assistant_provider(blocked_cfg)
+    assert desc_blocked.mode == "local_deterministic"
+    assert desc_blocked.external_ai_enabled is False
+
+    # HTTP integration check on GET /api/v1/audit/assistant/suggestions
+    app = create_app(trusted_cfg)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        ) as ac,
+    ):
+        await _register_user(ac, email="nodns-admin@acme.com", full_name="NoDNS Admin")
+        org = (await ac.post("/api/v1/organizations", json={"name": "NoDNS Org"})).json()
+        sugg = await ac.get(
+            "/api/v1/audit/assistant/suggestions",
+            headers={"X-Organization-Id": org["id"]},
+        )
+        assert sugg.status_code == 200
+        assert sugg.json()["provider_mode"] == "local_ollama"
+        assert dns_calls == []
+
+        # 2. Slow DNS lookup (resolver thread) must NOT block unrelated GET /health requests
+        slow_release = threading.Event()
+        slow_entered = threading.Event()
+
+        def _slow_dns(host: str, port: int, **_kw: Any) -> list[Any]:
+            slow_entered.set()
+            slow_release.wait(timeout=3.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.29.0.10", port))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _slow_dns)
+
+        dns_task = asyncio.create_task(
+            validate_and_classify_ollama_endpoint_async(
+                "https://ollama.internal:11434",
+                trusted_hosts=["ollama.internal"],
+                trusted_cidrs=["172.29.0.0/16"],
+                dns_timeout_seconds=2.0,
+                dns_max_concurrency=4,
+            )
+        )
+        # Wait briefly until worker thread is blocked in getaddrinfo
+        while not slow_entered.is_set():
+            await asyncio.sleep(0.01)
+
+        t0 = time.perf_counter()
+        health_res = await ac.get("/health")
+        health_elapsed = time.perf_counter() - t0
+        assert health_res.status_code == 200
+        assert health_elapsed < 0.25
+
+        slow_release.set()
+        trust = await dns_task
+        assert trust.pinned_ip == "172.29.0.10"
+        assert trust.is_local_trusted is True
+
+    # 3. DNS timeout produces fail-closed local_deterministic (never falls back to unpinned host)
+    stuck_gate = threading.Event()
+
+    def _stuck_dns(host: str, port: int, **_kw: Any) -> list[Any]:
+        stuck_gate.wait(timeout=3.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.29.0.10", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _stuck_dns)
+
+    timeout_cfg = trusted_cfg.model_copy(
+        update={
+            "audit_assistant_dns_timeout_seconds": 0.08,
+            "audit_assistant_dns_max_concurrency": 2,
+        }
+    )
+    timed_out_decision = await resolve_assistant_provider_async(timeout_cfg)
+    assert timed_out_decision.mode == "local_deterministic"
+    assert timed_out_decision.provider_name == "deterministic"
+    assert timed_out_decision.external_ai_enabled is False
+    assert "timed out" in (timed_out_decision.blocked_reason or "")
+
+    # 4. Bounded concurrency rejects 3rd request immediately while 2 hung threads hold slots
+    second_decision = await resolve_assistant_provider_async(timeout_cfg)
+    assert second_decision.mode == "local_deterministic"
+
+    t_cap = time.perf_counter()
+    with pytest.raises(AuditAssistantPrivacyError, match="capacity exceeded"):
+        await validate_and_classify_ollama_endpoint_async(
+            "https://ollama.internal:11434",
+            trusted_hosts=["ollama.internal"],
+            trusted_cidrs=["172.29.0.0/16"],
+            dns_timeout_seconds=2.0,
+            dns_max_concurrency=2,
+        )
+    assert (time.perf_counter() - t_cap) < 0.05
+
+    # Unblock hung threads and verify DNS slots recover cleanly
+    stuck_gate.set()
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+        try:
+            recovered = await validate_and_classify_ollama_endpoint_async(
+                "https://ollama.internal:11434",
+                trusted_hosts=["ollama.internal"],
+                trusted_cidrs=["172.29.0.0/16"],
+                dns_timeout_seconds=1.0,
+                dns_max_concurrency=2,
+            )
+            assert recovered.pinned_ip == "172.29.0.10"
+            break
+        except AuditAssistantPrivacyError:
+            continue
+    else:
+        raise AssertionError("DNS concurrency slots did not recover after threads finished.")
+
+    # 5. Thread-start failure (RuntimeError) & shutdown flag fail closed without slot leak
+    import app.audit.assistant as assistant_mod
+
+    def _fail_thread_start(self: threading.Thread) -> None:
+        raise RuntimeError("cannot start resolver thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_thread_start)
+    assert assistant_mod._dns_inflight_threads == 0
+    with pytest.raises(AuditAssistantPrivacyError, match="resolver unavailable"):
+        await validate_and_classify_ollama_endpoint_async(
+            "https://ollama.internal:11434",
+            trusted_hosts=["ollama.internal"],
+            trusted_cidrs=["172.29.0.0/16"],
+        )
+    assert assistant_mod._dns_inflight_threads == 0
+    monkeypatch.undo()
+
+    # 6. Explicit shutdown_dns_resolver() causes fail-closed rejection cleanly
+    try:
+        assistant_mod.shutdown_dns_resolver()
+        with pytest.raises(AuditAssistantPrivacyError, match="shut down"):
+            await validate_and_classify_ollama_endpoint_async(
+                "https://ollama.internal:11434",
+                trusted_hosts=["ollama.internal"],
+                trusted_cidrs=["172.29.0.0/16"],
+            )
+        assert assistant_mod._dns_inflight_threads == 0
+    finally:
+        with assistant_mod._DNS_SLOT_LOCK:
+            assistant_mod._dns_resolver_shutdown = False
+
+    # 7. Validate Settings bounds for response size, DNS timeout, and DNS concurrency
+    from pydantic import ValidationError as PydanticValidationError
+
+    from app.core.config import Settings
+
+    for bad_kw in (
+        {"ai_json_max_response_bytes": 512},
+        {"ai_json_max_response_bytes": 20_000_000},
+        {"audit_assistant_dns_timeout_seconds": 0.0},
+        {"audit_assistant_dns_max_concurrency": 0},
+    ):
+        with pytest.raises(PydanticValidationError):
+            Settings(secret_key="test-secret-key-at-least-thirty-two-chars-long", **bad_kw)
+
+
+def test_blocked_dns_resolver_allows_bounded_process_shutdown() -> None:
+    """Verify Python exits within bounded time even when getaddrinfo() is blocked for 30s."""
+    backend_dir = Path(__file__).resolve().parent.parent
+    script = """
+import asyncio, os, socket, sys, time
+os.environ.setdefault("SECRET_KEY", "test-secret-key-at-least-thirty-two-chars-long")
+from app.audit.assistant import resolve_assistant_provider_async, shutdown_dns_resolver
+from app.core.config import Settings
+
+def _blocked_getaddrinfo(*_args, **_kwargs):
+    time.sleep(30.0)
+    return []
+
+socket.getaddrinfo = _blocked_getaddrinfo
+
+async def _main():
+    cfg = Settings(
+        secret_key="test-secret-key-at-least-thirty-two-chars-long",
+        ai_provider="ollama",
+        ollama_base_url="https://ollama.internal:11434",
+        audit_assistant_allow_external_ai=False,
+        audit_assistant_trusted_ollama_hosts=["ollama.internal"],
+        audit_assistant_trusted_ollama_cidrs=["172.29.0.0/16"],
+        audit_assistant_dns_timeout_seconds=0.1,
+        audit_assistant_dns_max_concurrency=2,
+    )
+    decision = await resolve_assistant_provider_async(cfg)
+    assert decision.mode == "local_deterministic", decision
+    assert "timed out" in (decision.blocked_reason or "")
+    shutdown_dns_resolver()
+
+asyncio.run(_main())
+"""
+    t0 = time.perf_counter()
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        cwd=str(backend_dir),
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    elapsed = time.perf_counter() - t0
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}\nstdout={proc.stdout!r}"
+    assert elapsed < 4.5
+
+
+async def test_cloud_provider_timeout_and_proxy_trust_explicit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify configured assistant timeout and explicit proxy trust for Gemini/OpenAI vs Ollama."""
+    base_cfg = get_test_settings()
+    captured_client_kwargs: list[dict[str, Any]] = []
+    real_async_client = httpx.AsyncClient
+
+    def _ok_transport(_request: httpx.Request) -> httpx.Response:
+        inner = json.dumps({"intent_type": "query_events"})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": inner}]}}],
+                "choices": [{"message": {"content": inner}}],
+                "message": {"content": inner},
+            },
+        )
+
+    transport = httpx.MockTransport(_ok_transport)
+
+    def _spy_async_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        captured_client_kwargs.append(dict(kwargs))
+        return real_async_client(*args, **{**kwargs, "transport": transport})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _spy_async_client)
+
+    for cloud_kind, key_field in (("gemini", "gemini_api_key"), ("openai", "openai_api_key")):
+        for trust_env_flag in (True, False):
+            captured_client_kwargs.clear()
+            cfg = base_cfg.model_copy(
+                update={
+                    "ai_provider": cloud_kind,
+                    key_field: "dummy-cloud-key",
+                    "audit_assistant_allow_external_ai": True,
+                    "audit_assistant_timeout_seconds": 75.0,
+                    "ai_cloud_trust_env": trust_env_flag,
+                    "ai_json_max_response_bytes": 16_384,
+                }
+            )
+            decision = await resolve_assistant_provider_async(cfg)
+            assert decision.mode == "external_cloud"
+            res = await decision.provider.generate_json(system_prompt="sys", user_prompt="usr")
+            assert res.data == {"intent_type": "query_events"}
+            assert len(captured_client_kwargs) == 1
+            kw = captured_client_kwargs[0]
+            assert kw["timeout"] == 75.0
+            assert kw["trust_env"] is trust_env_flag
+            assert kw["follow_redirects"] is False
+
+    # Verify Ollama pinned transport remains trust_env=False even when ai_cloud_trust_env=True
+    captured_client_kwargs.clear()
+    ollama_cfg = base_cfg.model_copy(
+        update={
+            "ai_provider": "ollama",
+            "ollama_base_url": "http://127.0.0.1:11434",
+            "audit_assistant_timeout_seconds": 33.0,
+            "ai_cloud_trust_env": True,
+        }
+    )
+    ollama_dec = await resolve_assistant_provider_async(ollama_cfg)
+    assert ollama_dec.mode == "local_ollama"
+    assert isinstance(ollama_dec.provider, OllamaAIProvider)
+    assert ollama_dec.provider.timeout_seconds == 33.0
+    async with ollama_dec.provider._build_client(33.0):
+        pass
+    assert len(captured_client_kwargs) == 1
+    assert captured_client_kwargs[0]["trust_env"] is False
+    assert captured_client_kwargs[0]["follow_redirects"] is False
+    assert captured_client_kwargs[0]["timeout"] == 33.0

@@ -657,6 +657,83 @@ def _validate_embed_dims(vectors: list[list[float]], expected_dim: int, provider
             )
 
 
+DEFAULT_MAX_AI_JSON_RESPONSE_BYTES = 262_144  # 256 KiB hard ceiling for structured JSON calls
+
+
+async def _read_bounded_json_response(
+    resp: httpx.Response,
+    *,
+    provider_label: str,
+    max_bytes: int = DEFAULT_MAX_AI_JSON_RESPONSE_BYTES,
+    forbid_redirects: bool = False,
+) -> dict[str, Any]:
+    """Read an HTTP JSON response with upfront Content-Length and streamed byte caps."""
+    if max_bytes < 1:
+        raise ValueError("max_bytes must be >= 1.")
+    if forbid_redirects and 300 <= resp.status_code < 400:
+        raise AIProviderError(
+            f"{provider_label} HTTP redirects are forbidden for endpoint security."
+        )
+
+    raw_ce = resp.headers.get("content-encoding")
+    if raw_ce is not None:
+        encodings = [part.strip().lower() for part in raw_ce.split(",") if part.strip()]
+        if any(enc != "identity" for enc in encodings):
+            raise AIProviderError(
+                f"{provider_label} returned unsupported Content-Encoding: {raw_ce.strip()[:64]!r}."
+            )
+
+    raw_cl = resp.headers.get("content-length")
+    if raw_cl is not None:
+        try:
+            declared_length = int(raw_cl.strip())
+        except ValueError as exc:
+            raise AIProviderError(
+                f"{provider_label} returned invalid Content-Length header."
+            ) from exc
+        if declared_length < 0:
+            raise AIProviderError(f"{provider_label} returned negative Content-Length header.")
+        if declared_length > max_bytes:
+            raise AIProviderError(
+                f"{provider_label} response Content-Length exceeded maximum allowed "
+                f"{max_bytes} bytes."
+            )
+
+    if resp.is_stream_consumed:
+        # In-memory ByteStream responses (for example MockTransport content=/json=) are already
+        # materialized on the Response object; real HTTP and streaming responses take aiter_raw().
+        raw_bytes = resp.content
+        if len(raw_bytes) > max_bytes:
+            raise AIProviderError(
+                f"{provider_label} response exceeded maximum allowed {max_bytes} bytes."
+            )
+    else:
+        chunks: list[bytes] = []
+        total_bytes = 0
+        # Use aiter_raw() so HTTPX never eagerly decompresses payloads in memory before size checks.
+        async for chunk in resp.aiter_raw():
+            if not chunk:
+                continue
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise AIProviderError(
+                    f"{provider_label} response exceeded maximum allowed {max_bytes} bytes."
+                )
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    if resp.status_code >= 400:
+        err_snippet = raw_bytes[:300].decode("utf-8", errors="replace")
+        raise AIProviderError(f"{provider_label} error {resp.status_code}: {err_snippet}")
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AIProviderError(f"{provider_label} returned malformed JSON response.") from exc
+    if not isinstance(parsed, dict):
+        raise AIProviderError(f"{provider_label} returned non-object JSON payload.")
+    return parsed
+
+
 class OllamaAIProvider:
     """Local Ollama REST client using qwen3 / nomic-embed-text."""
 
@@ -670,6 +747,8 @@ class OllamaAIProvider:
         chat_model: str,
         embed_model: str,
         embed_dim: int = 768,
+        timeout_seconds: float = 180.0,
+        max_response_bytes: int = DEFAULT_MAX_AI_JSON_RESPONSE_BYTES,
         http_client_factory: Callable[[float], httpx.AsyncClient] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -677,6 +756,8 @@ class OllamaAIProvider:
         self.embed_model = embed_model
         self.embed_model_name = embed_model
         self.embed_dim = embed_dim
+        self.timeout_seconds = timeout_seconds
+        self.max_response_bytes = max_response_bytes
         self._http_client_factory = http_client_factory
 
     def _build_client(self, timeout: float) -> httpx.AsyncClient:
@@ -704,14 +785,25 @@ class OllamaAIProvider:
         }
         if self.model_name.lower().startswith("qwen3"):
             payload["think"] = False
-        async with self._build_client(180.0) as client:
-            resp = await client.post(f"{self.base_url}/api/chat", json=payload)
-            if 300 <= resp.status_code < 400:
-                raise AIProviderError("Ollama HTTP redirects are forbidden for endpoint security.")
-            if resp.status_code >= 400:
-                raise AIProviderError(f"Ollama error {resp.status_code}: {resp.text[:300]}")
-            body = resp.json()
-        raw_text = str(body.get("message", {}).get("content", ""))
+        async with (
+            self._build_client(self.timeout_seconds) as client,
+            client.stream(
+                "POST",
+                f"{self.base_url}/api/chat",
+                headers={"Accept-Encoding": "identity"},
+                json=payload,
+            ) as resp,
+        ):
+            body = await _read_bounded_json_response(
+                resp,
+                provider_label="Ollama",
+                max_bytes=self.max_response_bytes,
+                forbid_redirects=True,
+            )
+        message_obj = body.get("message")
+        if not isinstance(message_obj, dict):
+            raise AIProviderError("Ollama returned malformed chat response payload.")
+        raw_text = str(message_obj.get("content", ""))
         return AIGenerationResult(
             data=_extract_json_block(raw_text),
             raw_text=raw_text,
@@ -801,12 +893,18 @@ class GeminiAIProvider:
         chat_model: str,
         embed_model: str = "gemini-embedding-001",
         embed_dim: int = 768,
+        timeout_seconds: float = 60.0,
+        trust_env: bool = True,
+        max_response_bytes: int = DEFAULT_MAX_AI_JSON_RESPONSE_BYTES,
     ) -> None:
         self.api_key = api_key
         self.model_name = chat_model
         self.embed_model = embed_model
         self.embed_model_name = embed_model
         self.embed_dim = embed_dim
+        self.timeout_seconds = timeout_seconds
+        self.trust_env = trust_env
+        self.max_response_bytes = max_response_bytes
 
     async def generate_json(
         self,
@@ -829,21 +927,40 @@ class GeminiAIProvider:
                 "responseMimeType": "application/json",
             },
         }
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
+        async with (
+            httpx.AsyncClient(
+                timeout=self.timeout_seconds,
+                follow_redirects=False,
+                trust_env=self.trust_env,
+            ) as client,
+            client.stream(
+                "POST",
                 url,
-                headers={"x-goog-api-key": self.api_key},
+                headers={"x-goog-api-key": self.api_key, "Accept-Encoding": "identity"},
                 json=payload,
+            ) as resp,
+        ):
+            body = await _read_bounded_json_response(
+                resp,
+                provider_label="Gemini",
+                max_bytes=self.max_response_bytes,
             )
-            if resp.status_code >= 400:
-                raise AIProviderError(f"Gemini error {resp.status_code}: {resp.text[:300]}")
-            body = resp.json()
-        candidates = body.get("candidates") or []
+        candidates = body.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise AIProviderError("Gemini returned malformed response payload.")
         raw_text = ""
-        if candidates:
-            parts = candidates[0].get("content", {}).get("parts", [])
-            raw_text = "".join(str(p.get("text", "")) for p in parts)
-        usage = body.get("usageMetadata", {})
+        first_cand = candidates[0]
+        if not isinstance(first_cand, dict):
+            raise AIProviderError("Gemini returned malformed candidate payload.")
+        content_obj = first_cand.get("content") or {}
+        if not isinstance(content_obj, dict):
+            raise AIProviderError("Gemini returned malformed content payload.")
+        parts = content_obj.get("parts") or []
+        if not isinstance(parts, list):
+            raise AIProviderError("Gemini returned malformed content parts payload.")
+        raw_text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+        raw_usage = body.get("usageMetadata")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
         return AIGenerationResult(
             data=_extract_json_block(raw_text),
             raw_text=raw_text,
@@ -923,7 +1040,11 @@ class GeminiAIProvider:
             async for delta in _consume(client):
                 yield delta
         else:
-            async with httpx.AsyncClient(timeout=120.0) as owned_client:
+            async with httpx.AsyncClient(
+                timeout=120.0,
+                follow_redirects=False,
+                trust_env=self.trust_env,
+            ) as owned_client:
                 async for delta in _consume(owned_client):
                     yield delta
 
@@ -962,7 +1083,11 @@ class GeminiAIProvider:
         if client is not None:
             vectors = await _run(client)
         else:
-            async with httpx.AsyncClient(timeout=60.0) as owned_client:
+            async with httpx.AsyncClient(
+                timeout=60.0,
+                follow_redirects=False,
+                trust_env=self.trust_env,
+            ) as owned_client:
                 vectors = await _run(owned_client)
         _validate_embed_dims(vectors, self.embed_dim, self.provider_name)
         return vectors
@@ -981,12 +1106,18 @@ class OpenAIProvider:
         chat_model: str,
         embed_model: str = "text-embedding-3-small",
         embed_dim: int = 768,
+        timeout_seconds: float = 60.0,
+        trust_env: bool = True,
+        max_response_bytes: int = DEFAULT_MAX_AI_JSON_RESPONSE_BYTES,
     ) -> None:
         self.api_key = api_key
         self.model_name = chat_model
         self.embed_model = embed_model
         self.embed_model_name = embed_model
         self.embed_dim = embed_dim
+        self.timeout_seconds = timeout_seconds
+        self.trust_env = trust_env
+        self.max_response_bytes = max_response_bytes
 
     async def generate_json(
         self,
@@ -997,10 +1128,19 @@ class OpenAIProvider:
     ) -> AIGenerationResult:
         _ = json_schema
         t0 = time.perf_counter()
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
+        async with (
+            httpx.AsyncClient(
+                timeout=self.timeout_seconds,
+                follow_redirects=False,
+                trust_env=self.trust_env,
+            ) as client,
+            client.stream(
+                "POST",
                 "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}"},
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Accept-Encoding": "identity",
+                },
                 json={
                     "model": self.model_name,
                     "temperature": 0.1,
@@ -1010,12 +1150,22 @@ class OpenAIProvider:
                         {"role": "user", "content": user_prompt},
                     ],
                 },
+            ) as resp,
+        ):
+            body = await _read_bounded_json_response(
+                resp,
+                provider_label="OpenAI",
+                max_bytes=self.max_response_bytes,
             )
-            if resp.status_code >= 400:
-                raise AIProviderError(f"OpenAI error {resp.status_code}: {resp.text[:300]}")
-            body = resp.json()
-        raw_text = str(body["choices"][0]["message"]["content"])
-        usage = body.get("usage", {})
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise AIProviderError("OpenAI returned malformed response payload.")
+        msg = choices[0].get("message")
+        if not isinstance(msg, dict) or "content" not in msg or msg["content"] is None:
+            raise AIProviderError("OpenAI returned malformed chat message payload.")
+        raw_text = str(msg["content"])
+        raw_usage = body.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
         return AIGenerationResult(
             data=_extract_json_block(raw_text),
             raw_text=raw_text,
@@ -1094,14 +1244,22 @@ class OpenAIProvider:
             async for delta in _consume(client):
                 yield delta
         else:
-            async with httpx.AsyncClient(timeout=120.0) as owned_client:
+            async with httpx.AsyncClient(
+                timeout=120.0,
+                follow_redirects=False,
+                trust_env=self.trust_env,
+            ) as owned_client:
                 async for delta in _consume(owned_client):
                     yield delta
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(
+            timeout=120.0,
+            follow_redirects=False,
+            trust_env=self.trust_env,
+        ) as client:
             resp = await client.post(
                 "https://api.openai.com/v1/embeddings",
                 headers={"Authorization": f"Bearer {self.api_key}"},
@@ -1186,6 +1344,7 @@ def _build_single_provider(kind: str, settings: Settings) -> AIProvider:
             chat_model=settings.ollama_chat_model,
             embed_model=settings.ollama_embed_model,
             embed_dim=settings.rag_embedding_dim,
+            max_response_bytes=settings.ai_json_max_response_bytes,
         )
     if kind == "gemini" and settings.gemini_api_key:
         return GeminiAIProvider(
@@ -1193,6 +1352,8 @@ def _build_single_provider(kind: str, settings: Settings) -> AIProvider:
             chat_model=settings.gemini_chat_model,
             embed_model=settings.gemini_embed_model,
             embed_dim=settings.rag_embedding_dim,
+            trust_env=settings.ai_cloud_trust_env,
+            max_response_bytes=settings.ai_json_max_response_bytes,
         )
     if kind == "openai" and settings.openai_api_key:
         return OpenAIProvider(
@@ -1200,6 +1361,8 @@ def _build_single_provider(kind: str, settings: Settings) -> AIProvider:
             chat_model=settings.openai_chat_model,
             embed_model=settings.openai_embed_model,
             embed_dim=settings.rag_embedding_dim,
+            trust_env=settings.ai_cloud_trust_env,
+            max_response_bytes=settings.ai_json_max_response_bytes,
         )
     return DeterministicAIProvider(embed_dim=settings.rag_embedding_dim)
 
