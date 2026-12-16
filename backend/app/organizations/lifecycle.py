@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.database import acquire_org_lifecycle_shared_lock, set_tenant_context
 from app.organizations.models import OrganizationExecutionLease
 
-LeaseKind = Literal["worker_external", "rag_stream"]
+LeaseKind = Literal["worker_external", "rag_stream", "audit_assistant"]
 
 
 class OrganizationDeactivatedError(RuntimeError):

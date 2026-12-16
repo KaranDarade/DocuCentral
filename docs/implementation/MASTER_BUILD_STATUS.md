@@ -1,8 +1,8 @@
 # DocuCentral — Master End-to-End Build Status
 
-**Branch:** `feature/phase-1-foundation`
+**Branch:** `feature/phase-3-ai-audit-assistant`
 **Repository:** https://github.com/KaranDarade/DocuCentral
-**Updated:** 2026-12-04
+**Updated:** 2026-12-14
 
 ## Stage Tracker
 
@@ -20,6 +20,11 @@
 | Stage 9 | Complete Responsive Enterprise UI, Playwright E2E, Docker Worker, CI & Deployment Docs | Complete | 27 backend integration tests, 12 Vitest tests, Playwright E2E & CI checks verified |
 | Stage 10 | Production Hardening Remediation (P1/P2 Release Audit Blockers) | Complete | 39 backend Pytest + 14 Vitest + Playwright E2E (incl. preview/download/multi-tab) verified |
 | Stage 11 | Product Stabilization (`QA-01`–`QA-10`), Accessibility & Gemini 3.1 Flash-Lite Readiness | Complete | 67 backend Pytest + 21 Vitest + live Playwright E2E + 28 viewport/preservation checks passed |
+| Phase 2 | Audit Immutability, Detailed Audit/Activity, Organization Lifecycle & Dev Email Outbox | Complete | Merged into `main` (migration `0007`, immutable triggers, execution leases, outbox proxy) |
+| Phase 3 – Stage 1 | AI Audit Assistant Backend Foundation (`291c50d`) | Complete | Migration `0008` (`audit_assistant` lease kind), fail-closed config, `PinnedIPTransport` HTTPS pinning |
+| Phase 3 – Stage 2 | AI Audit Assistant Backend & API (`fb4e759`) | Complete | Two-stage intent/explanation service, evidence grounding, `POST /query` & `GET /suggestions`, `15/60s` limiter |
+| Phase 3 – Stage 3 | Frontend AI Audit Assistant (`9160f7c`) | Complete | `/audit` accessible tabs (`Audit Log` / `AI Assistant`), privacy banner, evidence focus & filter handoff |
+| Phase 3 – Stage 4 | Final Integration, Playwright E2E & Release Readiness | Complete | `114/114` backend Pytest, `47/47` Vitest, `next build` (`22/22`), `5/5` Playwright E2E, Compose check passed |
 
 ## Stage 10 Production Hardening Summary
 
@@ -62,3 +67,22 @@
 - **Responsive Layout, Hydration Gate, RBAC & Accessibility (`QA-03`, `QA-06`, `QA-07`, `QA-09`, `QA-10`, A11y):** Eliminated `375x812` mobile overflow on `/overview`, held workspace rendering behind loading/retry gates until organization hydration completes, replaced immediate single-click delete with accessible `role="dialog"` Archive confirmation, hid Upload/Edit/Toggle controls for non-privileged roles, cleared file inputs cleanly post-upload, added word/sentence-boundary trimming in `DeterministicAIProvider._clean_snippet_excerpt()`, and replaced nested `<Link><Button>` elements with `buttonVariants()`.
 - **Gemini 3.1 Flash-Lite & Embeddings Alignment:** Updated default `GEMINI_CHAT_MODEL` to `gemini-3.1-flash-lite` across config, `.env.example`, and `docker-compose.yml`, paired with `gemini-embedding-001` (`768` dims, `x-goog-api-key` header) and verified a 15-question grounded Q&A matrix + `429` error handling via `httpx.MockTransport` (live API execution remains `BLOCKED BY CREDENTIALS` until `GEMINI_API_KEY` is supplied).
 - **Verified Post-Stabilization Results:** `ruff format --check` (`103` files), `ruff check`, `mypy app` (`87` files), `pip-audit` (`0` vulnerabilities), Alembic `upgrade` / `downgrade -1` / `upgrade`, `pytest -v` (`67/67` passed, `0` warnings on disposable Postgres 18.4), `eslint`, `tsc --noEmit`, `vitest run` (`6` files, `21/21` passed), `next build`, live Playwright Chromium E2E (`1/1` passed), and `28` viewport/hydration/a11y checks (`0` horizontal overflow across `1440x900`, `1280x800`, `768x1024`, `375x812`).
+
+
+## Phase 3: AI Audit Assistant Completion Summary (2026-12-14)
+
+- **Foundation, Migration & Transport Security (Stage 1, `291c50d`):**
+  - Added fail-closed configuration settings (`AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI=false`, `AUDIT_ASSISTANT_TRUSTED_OLLAMA_HOSTS`, `AUDIT_ASSISTANT_TRUSTED_OLLAMA_CIDRS`, `AUDIT_ASSISTANT_RATE_LIMIT_MAX_REQUESTS=15`, `AUDIT_ASSISTANT_RATE_LIMIT_WINDOW_SECONDS=60`, `AUDIT_ASSISTANT_TIMEOUT_SECONDS=45.0`, `AUDIT_ASSISTANT_MAX_LOOKBACK_DAYS=365`, `AUDIT_ASSISTANT_HARD_MAX_LOOKBACK_DAYS=730`).
+  - Added Alembic migration `0008_audit_assistant_lease_kind` extending `ck_org_execution_leases_kind` to permit `audit_assistant` alongside `worker_external` and `rag_stream`, with `ACCESS EXCLUSIVE` active-lease downgrade protection and RLS preservation.
+  - Implemented DNS-pinned transport (`PinnedIPTransport` / `build_pinned_ollama_async_client`) preserving original `Host` headers and TLS SNI/certificate verification while blocking redirects and proxy env overrides.
+- **Assistant Orchestration & API (Stage 2, `fb4e759`):**
+  - Implemented read-only two-stage `AuditAssistantService` (`AuditQueryIntent` extraction via schema validation without AI-generated SQL, followed by pseudonymized Stage 2 explanation grounded against verified event aliases `[EVT_N]` and aggregate keys with deterministic fallback).
+  - Protected external inference with dedicated `audit_assistant` execution leases + background heartbeat renewal so organization deactivation drains cleanly.
+  - Exposed Admin-only `GET /api/v1/audit/assistant/suggestions` and `POST /api/v1/audit/assistant/query` enforcing CSRF, org-lifecycle checks, process-local `15/60s` per-`(organization_id, user_id)` rate limiting, and zero-PII `audit.assistant_queried` logging (excluding assistant queries from ordinary results by default).
+- **Frontend Audit Workspace & Stage 4 Verification (`9160f7c` + Stage 4 hardening):**
+  - Extended `/audit` with accessible `role="tablist"` views (`Audit Log` and `AI Assistant`) preserving existing Admin-only RBAC and `AuditEventFeed` pagination/filtering, external AI privacy disclosure banner, click-to-highlight `[EVT_N]` evidence badges, transparent `Open in Audit Log` handoff notes, and stale-response cancellation on organization switching.
+  - Wired all 8 `AUDIT_ASSISTANT_*` variables across `.env.example`, `docker-compose.yml`, `docker-compose.staging.yml`, and `deploy/scripts/check-staging-compose.py` (verifying `12` fail-closed staging vars and Caddy-only ports `80`/`443`).
+  - **Stage 4 Verified Results (Disposable PostgreSQL 18 on port `55432` with 4-role least privilege + Local Next.js / FastAPI / Worker stack on `3101` / `8101`):**
+    - Backend: `uv run ruff format --check` (`114` files), `uv run ruff check`, `uv run mypy app` (`90` source files), Alembic `0008` `upgrade head` -> `downgrade -1` -> `upgrade head` (`docucentral_migrator`), `uv run pytest -v --tb=short` (**`114/114` passed**, `0` failures, `0` skipped). Note: Windows local PostgreSQL 18 without `pgvector` exercises the `embedding_arr` fallback path; real `pgvector/pgvector:pg18` runs in GitHub CI.
+    - Frontend: `pnpm lint`, `pnpm typecheck`, `pnpm test` (`10` files, **`47/47` passed**), `pnpm build` (`next` `15.5.29`, `22/22` static pages), and full live Playwright E2E (`frontend/e2e/docucentral.spec.ts`: **`5/5` passed in `41.0s`** covering lifecycle, PR #1 stabilization, PR #2 audit/activity, PR #2 outbox security boundary, and Phase 3 Stage 4 AI Audit Assistant workflows).
+    - Known Operational Caveats: `AUDIT_ASSISTANT_RATE_LIMIT_*` (`15/60s`) uses a process-local sliding window per API instance; live external Gemini/OpenAI/Ollama calls remain gated behind `AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI=false` unless explicitly configured and approved in deployment.

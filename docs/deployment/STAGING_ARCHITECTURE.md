@@ -39,6 +39,12 @@ Private Network:
   ```
 - Keep all credentials in the host secret manager or protected `.env` (`chmod 600 .env`, never committed to Git).
 - **Zero frontend secret leakage:** `frontend` receives ONLY `BACKEND_INTERNAL_URL` (runtime App Router proxy). Never expose `SECRET_KEY`, database URLs, S3 keys, SMTP passwords, or AI API keys under `NEXT_PUBLIC_*` or `frontend.environment`.
+- **AI Audit Assistant Governance & Privacy Defaults:**
+  - `AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI` defaults fail-closed to `false` in Config and `docker-compose.staging.yml` (`check-staging-compose.py` verifies `12` fail-closed variables). Cloud providers (`gemini` / `openai`) and untrusted non-loopback `ollama` URLs are rejected unless explicitly opted in.
+  - Non-loopback private Ollama instances require explicit `AUDIT_ASSISTANT_TRUSTED_OLLAMA_HOSTS` / `AUDIT_ASSISTANT_TRUSTED_OLLAMA_CIDRS` allowlists (`PinnedIPTransport` enforces pinned socket IPs, original `Host`/TLS SNI verification, `trust_env=False`, and zero redirects).
+  - Assistant usage is **Admin-only**, strictly read-only (schema-validated structured `AuditQueryIntent`, zero AI-generated SQL, no persisted conversation history), with PII stripped before Stage 2 explanation payloads (`audit.assistant_queried` stores metadata/counts/filters without raw question text) and an external-AI disclosure banner shown in the UI prior to submission when enabled.
+  - Long-running assistant inferences hold a dedicated `audit_assistant` execution lease (`0008_audit_assistant_lease_kind`) with background heartbeat renewal so organization deactivation drains cleanly.
+  - Rate limiting (`AUDIT_ASSISTANT_RATE_LIMIT_MAX_REQUESTS=15` / `AUDIT_ASSISTANT_RATE_LIMIT_WINDOW_SECONDS=60` per `(organization_id, user_id)`) is **process-local in-memory**; multi-replica API deployments multiply effective allowance per worker process unless fronted by shared gateway throttling.
 - **Staging TLS & Cookies:** `APP_ENV=production`, `SESSION_COOKIE_SECURE=true`, `TRUST_PROXY_HEADERS=true`, `WEBHOOK_ALLOW_PRIVATE_IPS=false`, and exact non-local `https://` URLs in `CORS_ORIGINS` and `FRONTEND_URL`.
 
 ## 4. Embedding Model Separation & Re-Indexing Cutover
@@ -92,7 +98,7 @@ Private Network:
 ## 6. Deployment, Monitoring, Worker Recovery & Rollback
 
 - **Deploy:** `docker compose -f docker-compose.yml -f docker-compose.staging.yml up -d --build`
-- **Migrations:** Run automatically before API startup (`alembic upgrade head` using `docucentral_migrator`), or run manually first cleanly in maintenance windows.
+- **Migrations:** Run automatically before API startup (`alembic upgrade head` using non-superuser `docucentral_migrator`), or run manually first cleanly in maintenance windows. Note: on managed PostgreSQL or any fresh database where `pgvector` is available on the server, a database administrator (`postgres`/superuser) must execute `CREATE EXTENSION IF NOT EXISTS vector;` inside the target database before `docucentral_migrator` runs `alembic upgrade head` (migration `0001_phase1_foundation` treats an already-provisioned `vector` extension as a privilege-free `IF NOT EXISTS` no-op, whereas environments without `pgvector` use the `embedding_arr` fallback).
 - **Monitoring & Logs:** Probe `GET /health` and `GET /health/ready`; alert on container restarts, 5xx spikes, `processing_jobs` with `status='dead'`, and disk/memory thresholds.
 - **Worker Recovery & Dead-Letter Replay:** Stuck leases are automatically reaped after `WORKER_LEASE_SECONDS`. Dead-letter jobs (`status='dead'`) preserve `last_error`; after fixing root cause (e.g., temporary upstream outage), replay via `POST /api/v1/documents/{id}/reprocess`.
 - **Rollback:** Check out previous Git tag/commit (`git checkout <prev_sha>`), run `alembic downgrade -1` only if a schema migration was included and is backward-incompatible, and redeploy `up -d`.

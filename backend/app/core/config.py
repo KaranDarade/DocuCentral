@@ -1,5 +1,6 @@
 """Application settings loaded from environment variables."""
 
+import ipaddress
 from functools import lru_cache
 from urllib.parse import unquote, urlparse
 
@@ -132,6 +133,20 @@ class Settings(BaseSettings):
     extraction_review_confidence_threshold: float = 0.80
     rag_embedding_dim: int = 768
     webhook_allow_private_ips: bool = False
+    ai_json_max_response_bytes: int = 262_144
+    ai_cloud_trust_env: bool = True
+
+    # Phase 3: AI Audit Assistant (fail-closed defaults; external AI opt-in only)
+    audit_assistant_allow_external_ai: bool = False
+    audit_assistant_trusted_ollama_hosts: list[str] = Field(default_factory=list)
+    audit_assistant_trusted_ollama_cidrs: list[str] = Field(default_factory=list)
+    audit_assistant_rate_limit_max_requests: int = 15
+    audit_assistant_rate_limit_window_seconds: int = 60
+    audit_assistant_timeout_seconds: float = 45.0
+    audit_assistant_dns_timeout_seconds: float = 3.0
+    audit_assistant_dns_max_concurrency: int = 8
+    audit_assistant_max_lookback_days: int = 365
+    audit_assistant_hard_max_lookback_days: int = 730
 
     def effective_embedding_provider(self) -> str:
         raw = self.embedding_provider or self.ai_provider
@@ -319,6 +334,44 @@ class Settings(BaseSettings):
                 "(at least max(WORKER_LEASE_SECONDS, 2 * worker heartbeat interval "
                 f"{heartbeat_interval:.1f}s)) so execution leases cannot expire before renewal."
             )
+
+        if self.audit_assistant_rate_limit_max_requests < 1:
+            raise ValueError("AUDIT_ASSISTANT_RATE_LIMIT_MAX_REQUESTS must be at least 1.")
+        if self.audit_assistant_rate_limit_window_seconds < 1:
+            raise ValueError("AUDIT_ASSISTANT_RATE_LIMIT_WINDOW_SECONDS must be at least 1.")
+        if self.audit_assistant_timeout_seconds < 1.0:
+            raise ValueError("AUDIT_ASSISTANT_TIMEOUT_SECONDS must be at least 1.0.")
+        if self.audit_assistant_dns_timeout_seconds <= 0.0:
+            raise ValueError("AUDIT_ASSISTANT_DNS_TIMEOUT_SECONDS must be > 0.")
+        if self.audit_assistant_dns_max_concurrency < 1:
+            raise ValueError("AUDIT_ASSISTANT_DNS_MAX_CONCURRENCY must be at least 1.")
+        if self.ai_json_max_response_bytes < 1024 or self.ai_json_max_response_bytes > 10_485_760:
+            raise ValueError("AI_JSON_MAX_RESPONSE_BYTES must be between 1024 and 10485760 bytes.")
+        if self.audit_assistant_max_lookback_days < 1:
+            raise ValueError("AUDIT_ASSISTANT_MAX_LOOKBACK_DAYS must be at least 1.")
+        if self.audit_assistant_hard_max_lookback_days < self.audit_assistant_max_lookback_days:
+            raise ValueError(
+                "AUDIT_ASSISTANT_HARD_MAX_LOOKBACK_DAYS must be >= "
+                "AUDIT_ASSISTANT_MAX_LOOKBACK_DAYS."
+            )
+        for raw_cidr in self.audit_assistant_trusted_ollama_cidrs:
+            cleaned = raw_cidr.strip()
+            if not cleaned:
+                continue
+            try:
+                net = ipaddress.ip_network(cleaned, strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid CIDR in AUDIT_ASSISTANT_TRUSTED_OLLAMA_CIDRS: {raw_cidr!r}."
+                ) from exc
+            is_loopback_cidr = net.network_address.is_loopback and net.broadcast_address.is_loopback
+            if (not is_loopback_cidr) and (
+                net.is_link_local or net.is_multicast or net.is_unspecified or net.is_reserved
+            ):
+                raise ValueError(
+                    "AUDIT_ASSISTANT_TRUSTED_OLLAMA_CIDRS cannot allow link-local, multicast, "
+                    f"reserved, or unspecified networks ({raw_cidr!r})."
+                )
 
         return self
 

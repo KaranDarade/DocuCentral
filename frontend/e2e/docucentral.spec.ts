@@ -706,3 +706,545 @@ test("PR #2 Stage 4 development email outbox viewer signed-out password-reset fl
   await page.getByRole("button", { name: /clear outbox/i }).click();
   await expect(page.getByText(/no captured emails in memory yet/i)).toBeVisible();
 });
+
+test("Phase 3 Stage 4 – AI Audit Assistant end-to-end integration, RBAC, privacy, handoff, org-switch & responsive UX", async ({
+  browser,
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  const ts = Date.now();
+  const webBase = process.env.PLAYWRIGHT_BASE_URL || "http://127.0.0.1:3101";
+  const apiBase = process.env.BACKEND_INTERNAL_URL || "http://127.0.0.1:8101";
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  const adminEmail = `p3-admin-${ts}@acme.com`;
+  const orgAName = `P3 Alpha Org ${ts}`;
+  const orgBName = `P3 Beta Org ${ts}`;
+
+  // 1. Register Admin, create Org A & Org B, seed real archived + active docs in Org A & Org B
+  await page.goto("/register");
+  await page.getByLabel(/full name/i).fill("Phase3 Admin E2E");
+  await page.getByLabel(/work email/i).fill(adminEmail);
+  await page.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await page.getByRole("button", { name: /create account/i }).click();
+  await expect(page).toHaveURL(/\/overview/, { timeout: 20_000 });
+
+  await page.getByLabel("Organization name").fill(orgAName);
+  await page.getByRole("button", { name: /create organization/i }).click();
+  const orgSelect = page.getByLabel("Active Organization");
+  await expect(orgSelect).toContainText(orgAName);
+  const orgAVal = await orgSelect
+    .locator("option", { hasText: orgAName })
+    .first()
+    .getAttribute("value");
+  expect(orgAVal).toBeTruthy();
+
+  // Create Org B via header New Organization action, wait for active selection to switch, seed confidential doc
+  await page.getByRole("button", { name: /new organization/i }).click();
+  await page.getByLabel("Organization name").fill(orgBName);
+  await page.getByRole("button", { name: /create organization/i }).click();
+  await expect(orgSelect).toContainText(orgBName);
+  const orgBVal = await orgSelect
+    .locator("option", { hasText: orgBName })
+    .first()
+    .getAttribute("value");
+  expect(orgBVal).toBeTruthy();
+  await orgSelect.selectOption(orgBVal!);
+  await expect(orgSelect).toHaveValue(orgBVal!);
+
+  await page.getByRole("link", { name: /^documents$/i }).click();
+  await expect(page).toHaveURL(/\/documents/);
+  await page.locator("#doc-file").setInputFiles({
+    name: `beta_confidential_${ts}.txt`,
+    mimeType: "text/plain",
+    buffer: Buffer.from("Confidential Beta Org Agreement", "utf-8"),
+  });
+  await page.getByRole("button", { name: /upload document/i }).click();
+  await expect(
+    page.getByRole("link", { name: `beta_confidential_${ts}.txt` }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: `beta_confidential_${ts}.txt` }).click();
+  await page.getByRole("button", { name: /^archive$/i }).click();
+  await page.getByRole("button", { name: /^confirm archive$/i }).click();
+  await expect(page).toHaveURL(/\/documents$/);
+
+  // Switch back to Org A cleanly (wait for switch-org to finish) and upload archived + active docs
+  await orgSelect.selectOption(orgAVal!);
+  await expect(orgSelect).toHaveValue(orgAVal!);
+  await expect(
+    page.getByRole("link", { name: `beta_confidential_${ts}.txt` }),
+  ).toHaveCount(0);
+  await page.locator("#doc-file").setInputFiles({
+    name: `alpha_contract_${ts}.txt`,
+    mimeType: "text/plain",
+    buffer: Buffer.from("Alpha Org Contract Archive Candidate", "utf-8"),
+  });
+  await page.getByRole("button", { name: /upload document/i }).click();
+  await expect(
+    page.getByRole("link", { name: `alpha_contract_${ts}.txt` }),
+  ).toBeVisible();
+  await page.getByRole("link", { name: `alpha_contract_${ts}.txt` }).click();
+  await page.getByRole("button", { name: /^archive$/i }).click();
+  await page.getByRole("button", { name: /^confirm archive$/i }).click();
+  await expect(page).toHaveURL(/\/documents$/);
+
+  await page.locator("#doc-file").setInputFiles({
+    name: `alpha_active_spec_${ts}.txt`,
+    mimeType: "text/plain",
+    buffer: Buffer.from("Alpha Active Spec Document", "utf-8"),
+  });
+  await page.getByRole("button", { name: /upload document/i }).click();
+  await expect(
+    page.getByRole("link", { name: `alpha_active_spec_${ts}.txt` }),
+  ).toBeVisible();
+
+  // 2. Permissions: Unauthenticated & Non-Admin Viewer API + UI checks
+  const unauthSug = await request.get(`${apiBase}/api/v1/audit/assistant/suggestions`);
+  expect(unauthSug.status()).toBe(401);
+  const unauthQuery = await request.post(`${apiBase}/api/v1/audit/assistant/query`, {
+    headers: { "X-Requested-With": "XMLHttpRequest" },
+    data: { question: "Show archived documents" },
+  });
+  expect(unauthQuery.status()).toBe(401);
+
+  const viewerEmail = `p3-viewer-${ts}@acme.com`;
+  const viewerCtx = await browser.newContext();
+  const viewerPage = await viewerCtx.newPage();
+  await viewerPage.goto("/register");
+  await viewerPage.getByLabel(/full name/i).fill("Phase3 Viewer E2E");
+  await viewerPage.getByLabel(/work email/i).fill(viewerEmail);
+  await viewerPage.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await viewerPage.getByRole("button", { name: /create account/i }).click();
+  await expect(viewerPage).toHaveURL(/\/overview/, { timeout: 20_000 });
+
+  await page.getByRole("link", { name: /^team$/i }).click();
+  await page.locator("#invite-email").fill(viewerEmail);
+  await page.locator("#invite-role").selectOption("viewer");
+  await page.getByRole("button", { name: /add member/i }).click();
+  await expect(page.getByText(viewerEmail)).toBeVisible();
+
+  await viewerPage.reload();
+  await expect(viewerPage.getByLabel("Active Organization")).toContainText(orgAName);
+  await expect(viewerPage.getByRole("link", { name: /audit log/i })).toHaveCount(0);
+  await viewerPage.goto("/audit");
+  await expect(
+    viewerPage.getByText(/restricted to organization administrators/i),
+  ).toBeVisible();
+  await expect(
+    viewerPage.getByRole("tab", { name: /ai assistant/i }),
+  ).toHaveCount(0);
+  const orgAId = await page.getByLabel("Active Organization").inputValue();
+  const viewerSug = await viewerPage.request.get(
+    `${webBase}/api/v1/audit/assistant/suggestions`,
+    { headers: { "X-Organization-Id": orgAId } },
+  );
+  expect(viewerSug.status()).toBe(403);
+  const viewerQuery = await viewerPage.request.post(
+    `${webBase}/api/v1/audit/assistant/query`,
+    {
+      headers: {
+        "X-Requested-With": "XMLHttpRequest",
+        "X-Organization-Id": orgAId,
+      },
+      data: { question: "Show archived documents" },
+    },
+  );
+  expect(viewerQuery.status()).toBe(403);
+  await viewerCtx.close();
+
+  // Cross-org outsider isolation -> 404
+  const outsiderCtx = await browser.newContext();
+  const outsiderPage = await outsiderCtx.newPage();
+  await outsiderPage.goto("/register");
+  await outsiderPage.getByLabel(/full name/i).fill("Outsider User");
+  await outsiderPage.getByLabel(/work email/i).fill(`outsider-${ts}@other.com`);
+  await outsiderPage.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await outsiderPage.getByRole("button", { name: /create account/i }).click();
+  await expect(outsiderPage).toHaveURL(/\/overview/, { timeout: 20_000 });
+  const outsiderRes = await outsiderPage.request.get(
+    `${webBase}/api/v1/audit/assistant/suggestions`,
+    { headers: { "X-Organization-Id": orgAId } },
+  );
+  expect(outsiderRes.status()).toBe(404);
+  await outsiderCtx.close();
+
+  // 3. Admin Audit Workspace Tabs, Keyboard Navigation & Privacy Banner
+  await page.getByRole("link", { name: /audit log/i }).click();
+  await expect(page).toHaveURL(/\/audit/);
+  const logTab = page.getByRole("tab", { name: /^audit log$/i });
+  const aiTab = page.getByRole("tab", { name: /^ai assistant$/i });
+  await expect(logTab).toHaveAttribute("aria-selected", "true");
+  await logTab.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(aiTab).toHaveAttribute("aria-selected", "true");
+  await expect(aiTab).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(logTab).toHaveAttribute("aria-selected", "true");
+  await expect(logTab).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(aiTab).toHaveAttribute("aria-selected", "true");
+
+  await expect(
+    page.getByText("External Cloud AI: Disabled – Local/Deterministic Mode"),
+  ).toBeVisible();
+  await expect(page.getByText(/Provider:\s*deterministic/i)).toBeVisible();
+  const bodyContent = await page.locator("body").innerText();
+  expect(bodyContent).not.toContain("ci_postgres_password");
+  expect(bodyContent).not.toContain("app_pw");
+
+  // 4. Live Query via Shift+Enter (newline) -> Enter (submit), Evidence Navigation & Non-Pollution
+  const box = page.getByLabel("Ask an audit question");
+  await box.focus();
+  await box.fill("Show archived documents");
+  await page.keyboard.press("Shift+Enter");
+  await expect(box).toHaveValue("Show archived documents\n");
+  await box.fill("Show archived documents in the last 30 days");
+  const archQueryDone = page.waitForResponse(
+    (res) =>
+      res.url().includes("/api/v1/audit/assistant/query") &&
+      res.request().method() === "POST",
+  );
+  await page.keyboard.press("Enter");
+  expect((await archQueryDone).status()).toBe(200);
+
+  const verifiedSection = page.getByRole("region", {
+    name: "Verified Database Results",
+  });
+  const aiSection = page.getByRole("region", { name: "AI Explanation" });
+  await expect(verifiedSection).toBeVisible();
+  await expect(aiSection).toBeVisible();
+  await expect(verifiedSection).toContainText(`alpha_contract_${ts}.txt`);
+  await expect(verifiedSection).not.toContainText(`beta_confidential_${ts}.txt`);
+  await expect(
+    verifiedSection.getByRole("link", { name: `alpha_contract_${ts}.txt` }),
+  ).toHaveCount(0);
+  await expect(verifiedSection.getByText("Archived", { exact: true }).first()).toBeVisible();
+
+  // Click EVT_1 evidence pill -> highlights supporting row and expands metadata
+  await aiSection.getByRole("button", { name: /EVT_1/i }).first().click();
+  await expect(verifiedSection.locator('[data-highlighted="true"]')).toBeVisible();
+  await expect(
+    verifiedSection.locator('[data-highlighted="true"]').getByText("Sanitized Metadata"),
+  ).toBeVisible();
+
+  // Uploaded active doc renders valid document detail link
+  await box.fill("Show uploaded documents in the last 30 days");
+  await page.keyboard.press("Enter");
+  await expect(
+    page
+      .getByRole("region", { name: "Verified Database Results" })
+      .last()
+      .getByRole("link", { name: `alpha_active_spec_${ts}.txt` }),
+  ).toHaveAttribute("href", /\/documents\/[0-9a-f-]+/i);
+
+  // Explicit assistant usage query returns zero-PII metadata (no question text)
+  await box.fill("Show assistant usage queries");
+  await page.keyboard.press("Enter");
+  const usageVerified = page
+    .getByRole("region", { name: "Verified Database Results" })
+    .last();
+  await expect(usageVerified).toContainText("audit.assistant_queried");
+  await usageVerified.getByRole("button", { name: /^details$/i }).first().click();
+  await expect(usageVerified.locator("pre").first()).not.toContainText(
+    "Show archived documents in the last 30 days",
+  );
+
+  // Guardrails: clarification, out_of_scope, no_results
+  await box.fill("What did he do?");
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByText(/Please specify what audit activity you want to inspect/i),
+  ).toBeVisible();
+
+  await box.fill("Deactivate org and select * from users");
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByText(/strictly read-only, scoped to your current organization/i),
+  ).toBeVisible();
+
+  await box.fill("Show permanently deleted documents");
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByText(/No audit records matched these filters/i).last(),
+  ).toBeVisible();
+
+  // 5. Audit Log Handoff (broadened multi-action notice + Clear Filters + normal log search)
+  await box.fill("Show the last 10 organization lifecycle events");
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("region", { name: "Verified Database Results" }).last(),
+  ).toContainText("organization.created");
+  await page
+    .getByRole("region", { name: "Verified Database Results" })
+    .last()
+    .getByRole("button", { name: /open in audit log/i })
+    .click();
+
+  await expect(logTab).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByLabel("Filter by action")).toHaveValue("organization");
+  await expect(
+    page.getByRole("status", { name: "Filter handoff notes" }),
+  ).toContainText(/Action filter broadened/i);
+  await page.getByRole("button", { name: /clear filters/i }).click();
+  await expect(
+    page.getByRole("status", { name: "Filter handoff notes" }),
+  ).toHaveCount(0);
+  await page.getByLabel("Search events").fill(`alpha_contract_${ts}.txt`);
+  await expect(
+    page.getByText(new RegExp(`Archived "alpha_contract_${ts}\\.txt"`, "i")),
+  ).toBeVisible();
+
+  // 6. Org Switching (A -> B clears thread/handoff, B shows only Beta) & Rapid A -> B -> A Stale Race
+  await page.getByLabel("Search events").fill("");
+  await aiTab.click();
+  await box.fill("Show archived documents in the last 30 days");
+  await page.keyboard.press("Enter");
+  await expect(page.getByText(`alpha_contract_${ts}.txt`).first()).toBeVisible();
+
+  await orgSelect.selectOption(orgBVal!);
+  await expect(orgSelect).toHaveValue(orgBVal!);
+  await expect(page.getByText(`alpha_contract_${ts}.txt`)).toHaveCount(0);
+  await page.getByLabel("Ask an audit question").fill("Show archived documents in the last 30 days");
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("region", { name: "Verified Database Results" }).last(),
+  ).toContainText(`beta_confidential_${ts}.txt`);
+
+  // Safe synthetic checks on isolated routes: external_ai_enabled disclosure, degraded fallback,
+  // fabricated EVT_999 omitted, and stale rapid A->B->A response discard
+  await orgSelect.selectOption(orgAVal!);
+  await expect(orgSelect).toHaveValue(orgAVal!);
+  let slowHoldResolve!: () => void;
+  const slowHold = new Promise<void>((r) => {
+    slowHoldResolve = r;
+  });
+  await page.route("**/api/v1/audit/assistant/query", async (route) => {
+    await slowHold;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        status: "answered",
+        summary: "STALE_ORG_A_RACE_RESPONSE",
+        highlights: [],
+        limitations: null,
+        explanation_source: "deterministic_local",
+        applied_filters: {
+          actions: [],
+          actor: null,
+          resource_type: null,
+          document_query: null,
+          search_query: null,
+          date_from: null,
+          date_to: null,
+          comparison_date_from: null,
+          comparison_date_to: null,
+          sort_order: "desc",
+          limit: 20,
+          include_assistant_usage: false,
+        },
+        aggregates: {
+          total_matching: 0,
+          returned_count: 0,
+          truncated: false,
+          action_counts: [],
+          top_actors: [],
+          comparison_counts: null,
+        },
+        ambiguous_actors: [],
+        events: [],
+        provider_metadata: {
+          provider: "deterministic",
+          model: "deterministic-v1",
+          external_ai_enabled: false,
+          degraded: false,
+          mode: "local_deterministic",
+        },
+      }),
+    });
+  });
+
+  await page.getByLabel("Ask an audit question").fill("Delayed org A query");
+  await page.keyboard.press("Enter");
+  await orgSelect.selectOption(orgBVal!);
+  await expect(orgSelect).toHaveValue(orgBVal!);
+  await orgSelect.selectOption(orgAVal!);
+  await expect(orgSelect).toHaveValue(orgAVal!);
+  slowHoldResolve();
+  await page.waitForTimeout(150);
+  await expect(page.getByText("STALE_ORG_A_RACE_RESPONSE")).toHaveCount(0);
+  await page.unroute("**/api/v1/audit/assistant/query");
+
+  // External AI enabled banner + blocked-until-loaded retry + degraded fallback + 375x812 viewport
+  let failSuggestionsOnce = true;
+  await page.route("**/api/v1/audit/assistant/suggestions", async (route) => {
+    if (failSuggestionsOnce) {
+      failSuggestionsOnce = false;
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { code: "service_unavailable", message: "Provider check unavailable" },
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        suggestions: [
+          {
+            label: "Archived documents (30d)",
+            question: "Show documents archived in the last 30 days",
+            category: "Documents",
+          },
+        ],
+        capabilities: {
+          actions: ["document.archived"],
+          resource_types: ["document"],
+          max_question_length: 500,
+          max_history_turns: 3,
+          max_results_per_query: 50,
+          max_lookback_days: 365,
+          read_only: true,
+        },
+        external_ai_enabled: true,
+        provider_mode: "external_cloud",
+        provider_label: "gemini",
+        model_label: "gemini-3.1-flash-lite",
+      }),
+    });
+  });
+  await page.reload();
+  await page.getByRole("tab", { name: /^ai assistant$/i }).click();
+  await expect(
+    page.getByText(/Unable to load AI Audit Assistant configuration/i),
+  ).toBeVisible();
+  await expect(page.getByLabel("Ask an audit question")).toBeDisabled();
+  await page.getByRole("button", { name: /^retry$/i }).click();
+  await expect(page.getByText("External Cloud AI Enabled")).toBeVisible();
+  await expect(
+    page.getByText(/Your typed question text may be sent to the configured cloud provider/i),
+  ).toBeVisible();
+
+  await page.route("**/api/v1/audit/assistant/query", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        status: "answered",
+        summary: "Found 1 archived event in deterministic fallback mode.",
+        highlights: [
+          {
+            text: "Fabricated ghost event must not render link",
+            evidence_type: "event",
+            event_ids: ["99999999-9999-4999-8999-999999999999"],
+            event_aliases: ["EVT_999"],
+            aggregate_key: null,
+          },
+        ],
+        limitations: "External narrative failed; using deterministic fallback.",
+        explanation_source: "deterministic_fallback",
+        applied_filters: {
+          actions: ["document.archived"],
+          actor: null,
+          resource_type: "document",
+          document_query: null,
+          search_query: null,
+          date_from: null,
+          date_to: null,
+          comparison_date_from: null,
+          comparison_date_to: null,
+          sort_order: "desc",
+          limit: 20,
+          include_assistant_usage: false,
+        },
+        aggregates: {
+          total_matching: 1,
+          returned_count: 1,
+          truncated: false,
+          action_counts: [{ action: "document.archived", count: 1 }],
+          top_actors: [],
+          comparison_counts: null,
+        },
+        ambiguous_actors: [],
+        events: [
+          {
+            id: "11111111-1111-4111-8111-111111111111",
+            organization_id: orgAId,
+            actor_user_id: null,
+            actor_name: "System Worker",
+            actor_email: null,
+            action: "document.archived",
+            summary: `Archived "alpha_contract_${ts}.txt"`,
+            resource_type: "document",
+            resource_id: null,
+            document_id: null,
+            document_filename: `alpha_contract_${ts}.txt`,
+            document_is_archived: true,
+            metadata_json: {},
+            created_at: new Date().toISOString(),
+          },
+        ],
+        provider_metadata: {
+          provider: "gemini",
+          model: "gemini-3.1-flash-lite",
+          external_ai_enabled: true,
+          degraded: true,
+          mode: "external_cloud",
+        },
+      }),
+    });
+  });
+  await page.getByLabel("Ask an audit question").fill("Show archived documents");
+  await page.keyboard.press("Enter");
+  await expect(page.getByText(/Degraded mode:/i).last()).toBeVisible();
+  await expect(page.getByRole("button", { name: /EVT_999/i })).toHaveCount(0);
+  await page.unroute("**/api/v1/audit/assistant/query");
+
+  await page.setViewportSize({ width: 375, height: 812 });
+  const mobileOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(mobileOverflow).toBeLessThanOrEqual(2);
+  await page.unroute("**/api/v1/audit/assistant/suggestions");
+
+  // 7. Real backend 429 rate-limit check in an isolated synthetic context (15 allowed, 16th = 429)
+  const rlCtx = await browser.newContext();
+  const rlPage = await rlCtx.newPage();
+  await rlPage.goto("/register");
+  await rlPage.getByLabel(/full name/i).fill("Rate Limit E2E");
+  await rlPage.getByLabel(/work email/i).fill(`rl-admin-${ts}@acme.com`);
+  await rlPage.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await rlPage.getByRole("button", { name: /create account/i }).click();
+  await expect(rlPage).toHaveURL(/\/overview/, { timeout: 20_000 });
+  await rlPage.getByLabel("Organization name").fill(`RL Org ${ts}`);
+  await rlPage.getByRole("button", { name: /create organization/i }).click();
+  await expect(rlPage.getByLabel("Active Organization")).toContainText(`RL Org ${ts}`);
+
+  const rlOrgId = await rlPage.getByLabel("Active Organization").inputValue();
+  for (let i = 0; i < 15; i += 1) {
+    const okRes = await rlPage.request.post(`${webBase}/api/v1/audit/assistant/query`, {
+      headers: {
+        "X-Requested-With": "XMLHttpRequest",
+        "X-Organization-Id": rlOrgId,
+      },
+      data: { question: "What did he do?" },
+    });
+    expect(okRes.status()).toBe(200);
+  }
+  const limitedRes = await rlPage.request.post(`${webBase}/api/v1/audit/assistant/query`, {
+    headers: {
+      "X-Requested-With": "XMLHttpRequest",
+      "X-Organization-Id": rlOrgId,
+    },
+    data: { question: "What did he do?" },
+  });
+  expect(limitedRes.status()).toBe(429);
+  await rlCtx.close();
+
+  expect(pageErrors).toEqual([]);
+});

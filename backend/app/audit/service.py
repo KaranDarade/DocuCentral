@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import String, and_, cast, func, or_, select
+from sqlalchemy import Select, String, and_, case, cast, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.models import AuditEvent
 from app.audit.schemas import AuditEventResponse
 from app.auth.models import User
+from app.core.database import set_tenant_context
+from app.core.exceptions import BadRequestError
 from app.documents.models import Document
 from app.organizations.permissions import OrgRole
 from app.reviews.models import ReviewTask
@@ -65,6 +68,16 @@ _ACTION_METADATA_ALLOWLIST: dict[str, frozenset[str]] = {
         }
     ),
     "job.": frozenset({"job_type", "idempotency_key", "fencing_token"}),
+    "audit.": frozenset(
+        {
+            "status",
+            "result_count",
+            "action_filter_count",
+            "provider",
+            "external_ai_used",
+            "degraded",
+        }
+    ),
 }
 
 _FORBIDDEN_METADATA_KEYS: frozenset[str] = frozenset(
@@ -279,6 +292,11 @@ def format_action_summary(
             f"Enqueued job ({meta['job_type']})" if meta.get("job_type") else "Enqueued job"
         ),
         "job.replayed": "Replayed background job",
+        "audit.assistant_queried": (
+            f"Queried AI audit assistant ({meta['result_count']} results)"
+            if meta.get("result_count") is not None
+            else "Queried AI audit assistant"
+        ),
     }
     if action in summaries:
         return summaries[action]
@@ -379,8 +397,14 @@ class AuditService:
         return list(result.scalars().all())
 
     @staticmethod
-    async def query_enriched_events(
-        session: AsyncSession,
+    def _build_action_clause(action_filter: str) -> Any:
+        act = action_filter.strip()
+        if "." in act:
+            return AuditEvent.action == act
+        return AuditEvent.action.ilike(f"{_escape_like(act)}.%", escape="\\")
+
+    @staticmethod
+    def _build_filtered_stmt(
         *,
         organization_id: UUID,
         viewer_role: str = OrgRole.ADMIN.value,
@@ -388,14 +412,15 @@ class AuditService:
         actor_user_id: UUID | None = None,
         actor: str | None = None,
         action: str | None = None,
+        actions: Sequence[str] | None = None,
+        exclude_actions: Sequence[str] | None = None,
         resource_type: str | None = None,
+        document_query: str | None = None,
         date_from: datetime | None = None,
         date_to: datetime | None = None,
         q: str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[list[AuditEventResponse], int]:
-        """Query enriched, redacted audit events with server-side RBAC scoping and filters."""
+    ) -> tuple[Select[AuditEvent, str, str], bool]:
+        """Build parameterized, tenant- and RBAC-scoped audit SELECT statement."""
         stmt = (
             select(AuditEvent, User.full_name, User.email)
             .outerjoin(User, User.id == AuditEvent.actor_user_id)
@@ -405,7 +430,7 @@ class AuditService:
         # Enforce role visibility strictly at query time
         if viewer_role == OrgRole.VIEWER.value:
             if viewer_user_id is None:
-                return [], 0
+                return stmt, True
             stmt = stmt.where(AuditEvent.actor_user_id == viewer_user_id)
         elif viewer_role == OrgRole.REVIEWER.value:
             org_doc_ids = select(cast(Document.id, String)).where(
@@ -455,21 +480,63 @@ class AuditService:
                     )
                 )
 
-        if action and action.strip():
-            act = action.strip()
-            if "." in act:
-                stmt = stmt.where(AuditEvent.action == act)
-            else:
-                stmt = stmt.where(AuditEvent.action.ilike(f"{_escape_like(act)}.%", escape="\\"))
+        normalized_actions = [a.strip() for a in (actions or ()) if a and a.strip()]
+        if action and action.strip() and action.strip() not in normalized_actions:
+            normalized_actions.append(action.strip())
+        if len(normalized_actions) == 1:
+            stmt = stmt.where(AuditService._build_action_clause(normalized_actions[0]))
+        elif len(normalized_actions) > 1:
+            stmt = stmt.where(
+                or_(*(AuditService._build_action_clause(a) for a in normalized_actions))
+            )
+
+        if exclude_actions:
+            excluded_exact = [a.strip() for a in exclude_actions if a and "." in a.strip()]
+            excluded_prefix = [a.strip() for a in exclude_actions if a and "." not in a.strip()]
+            if excluded_exact:
+                stmt = stmt.where(~AuditEvent.action.in_(excluded_exact))
+            for pref in excluded_prefix:
+                stmt = stmt.where(~AuditEvent.action.ilike(f"{_escape_like(pref)}.%", escape="\\"))
 
         if resource_type and resource_type.strip():
             stmt = stmt.where(AuditEvent.resource_type == resource_type.strip())
 
+        if document_query and document_query.strip():
+            doc_term = f"%{_escape_like(document_query.strip())}%"
+            doc_matches = select(cast(Document.id, String)).where(
+                Document.organization_id == organization_id,
+                or_(
+                    Document.original_filename.ilike(doc_term, escape="\\"),
+                    Document.title.ilike(doc_term, escape="\\"),
+                ),
+            )
+            task_matches = select(cast(ReviewTask.id, String)).where(
+                ReviewTask.organization_id == organization_id,
+                cast(ReviewTask.document_id, String).in_(doc_matches),
+            )
+            stmt = stmt.where(
+                or_(
+                    AuditEvent.metadata_json["filename"].astext.ilike(doc_term, escape="\\"),
+                    and_(
+                        AuditEvent.resource_type == "document",
+                        AuditEvent.resource_id.in_(doc_matches),
+                    ),
+                    and_(
+                        AuditEvent.resource_type == "review_task",
+                        or_(
+                            AuditEvent.resource_id.in_(task_matches),
+                            AuditEvent.metadata_json["document_id"].astext.in_(doc_matches),
+                        ),
+                    ),
+                )
+            )
+
         dt_from = _normalize_dt(date_from)
+        dt_to = _normalize_dt(date_to)
+        if dt_from is not None and dt_to is not None and dt_from > dt_to:
+            raise BadRequestError("date_from must be earlier than or equal to date_to.")
         if dt_from is not None:
             stmt = stmt.where(AuditEvent.created_at >= dt_from)
-
-        dt_to = _normalize_dt(date_to)
         if dt_to is not None:
             stmt = stmt.where(AuditEvent.created_at <= dt_to)
 
@@ -511,17 +578,61 @@ class AuditService:
                 )
             )
 
+        return stmt, False
+
+    @staticmethod
+    async def query_enriched_events(
+        session: AsyncSession,
+        *,
+        organization_id: UUID,
+        viewer_role: str = OrgRole.ADMIN.value,
+        viewer_user_id: UUID | None = None,
+        actor_user_id: UUID | None = None,
+        actor: str | None = None,
+        action: str | None = None,
+        actions: Sequence[str] | None = None,
+        exclude_actions: Sequence[str] | None = None,
+        resource_type: str | None = None,
+        document_query: str | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        q: str | None = None,
+        sort_order: Literal["asc", "desc"] = "desc",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[AuditEventResponse], int]:
+        """Query enriched, redacted audit events with server-side RBAC scoping and filters."""
+        await set_tenant_context(session, organization_id)
+        stmt, empty = AuditService._build_filtered_stmt(
+            organization_id=organization_id,
+            viewer_role=viewer_role,
+            viewer_user_id=viewer_user_id,
+            actor_user_id=actor_user_id,
+            actor=actor,
+            action=action,
+            actions=actions,
+            exclude_actions=exclude_actions,
+            resource_type=resource_type,
+            document_query=document_query,
+            date_from=date_from,
+            date_to=date_to,
+            q=q,
+        )
+        if empty:
+            return [], 0
+
         count_subq = stmt.with_only_columns(AuditEvent.id).subquery()
         total = int(
             (await session.execute(select(func.count()).select_from(count_subq))).scalar_one()
         )
 
+        order_clauses = (
+            (AuditEvent.created_at.asc(), AuditEvent.id.asc())
+            if sort_order == "asc"
+            else (AuditEvent.created_at.desc(), AuditEvent.id.desc())
+        )
         page_rows = (
-            await session.execute(
-                stmt.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc())
-                .limit(limit)
-                .offset(offset)
-            )
+            await session.execute(stmt.order_by(*order_clauses).limit(limit).offset(offset))
         ).all()
 
         # Batch-resolve review_task -> document_id and document metadata within org
@@ -637,6 +748,117 @@ class AuditService:
             )
 
         return enriched, total
+
+    @staticmethod
+    async def aggregate_event_counts(
+        session: AsyncSession,
+        *,
+        organization_id: UUID,
+        viewer_role: str = OrgRole.ADMIN.value,
+        viewer_user_id: UUID | None = None,
+        actor_user_id: UUID | None = None,
+        actor: str | None = None,
+        action: str | None = None,
+        actions: Sequence[str] | None = None,
+        exclude_actions: Sequence[str] | None = None,
+        resource_type: str | None = None,
+        document_query: str | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        q: str | None = None,
+        max_action_buckets: int = 20,
+        max_actor_buckets: int = 10,
+    ) -> dict[str, Any]:
+        """Compute bounded factual totals, action counts, and top-actor counts under tenant RLS."""
+        await set_tenant_context(session, organization_id)
+        stmt, empty = AuditService._build_filtered_stmt(
+            organization_id=organization_id,
+            viewer_role=viewer_role,
+            viewer_user_id=viewer_user_id,
+            actor_user_id=actor_user_id,
+            actor=actor,
+            action=action,
+            actions=actions,
+            exclude_actions=exclude_actions,
+            resource_type=resource_type,
+            document_query=document_query,
+            date_from=date_from,
+            date_to=date_to,
+            q=q,
+        )
+        if empty:
+            return {"total": 0, "action_counts": [], "top_actors": []}
+
+        fallback_actor_label = case(
+            (AuditEvent.actor_user_id.is_(None), literal("System Worker")),
+            else_=literal("Unknown User"),
+        )
+        resolved_actor_name = func.coalesce(
+            func.nullif(AuditEvent.actor_name_snapshot, ""),
+            func.nullif(User.full_name, ""),
+            fallback_actor_label,
+        ).label("resolved_actor_name")
+        resolved_actor_email = func.coalesce(
+            func.nullif(AuditEvent.actor_email_snapshot, ""),
+            func.nullif(User.email, ""),
+        ).label("resolved_actor_email")
+
+        base_subq = stmt.with_only_columns(
+            AuditEvent.id.label("event_id"),
+            AuditEvent.action.label("action"),
+            AuditEvent.actor_user_id.label("actor_user_id"),
+            resolved_actor_name,
+            resolved_actor_email,
+        ).subquery()
+
+        total = int(
+            (await session.execute(select(func.count()).select_from(base_subq))).scalar_one()
+        )
+
+        action_rows = (
+            await session.execute(
+                select(base_subq.c.action, func.count().label("cnt"))
+                .group_by(base_subq.c.action)
+                .order_by(func.count().desc(), base_subq.c.action.asc())
+                .limit(max(1, min(max_action_buckets, 50)))
+            )
+        ).all()
+
+        actor_rows = (
+            await session.execute(
+                select(
+                    base_subq.c.actor_user_id,
+                    base_subq.c.resolved_actor_name,
+                    base_subq.c.resolved_actor_email,
+                    func.count().label("cnt"),
+                )
+                .group_by(
+                    base_subq.c.actor_user_id,
+                    base_subq.c.resolved_actor_name,
+                    base_subq.c.resolved_actor_email,
+                )
+                .order_by(func.count().desc(), base_subq.c.resolved_actor_name.asc())
+                .limit(max(1, min(max_actor_buckets, 25)))
+            )
+        ).all()
+
+        return {
+            "total": total,
+            "action_counts": [{"action": str(row[0]), "count": int(row[1])} for row in action_rows],
+            "top_actors": [
+                {
+                    "actor_user_id": row[0],
+                    "actor_name": (
+                        "System Worker"
+                        if row[0] is None and not row[1]
+                        else (str(row[1]) if row[1] else "Unknown User")
+                    ),
+                    "actor_email": row[2],
+                    "count": int(row[3]),
+                }
+                for row in actor_rows
+            ],
+        }
 
     @staticmethod
     def visibility_scope_for_role(role: str) -> str:

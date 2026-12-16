@@ -106,6 +106,126 @@ export interface AuditEventListResponse {
   visibility_scope?: string | null;
 }
 
+export type AuditAssistantProviderMode =
+  | "local_deterministic"
+  | "local_ollama"
+  | "external_cloud";
+
+export type AuditHighlightEvidenceType =
+  | "event"
+  | "action_aggregate"
+  | "actor_aggregate"
+  | "period_comparison";
+
+export interface ConversationQuestionTurn {
+  question: string;
+}
+
+export interface AuditAssistantQueryRequest {
+  question: string;
+  conversation_history: ConversationQuestionTurn[];
+}
+
+export interface AuditHighlightItem {
+  text: string;
+  evidence_type: AuditHighlightEvidenceType;
+  event_ids: string[];
+  event_aliases: string[];
+  aggregate_key: string | null;
+}
+
+export interface AuditActionCountItem {
+  action: string;
+  count: number;
+}
+
+export interface AuditActorCountItem {
+  actor_user_id: string | null;
+  actor_name: string;
+  actor_email: string | null;
+  count: number;
+}
+
+export interface AuditPeriodComparisonResponse {
+  primary_total: number;
+  comparison_total: number;
+  delta: number;
+}
+
+export interface AuditAggregateSummaryResponse {
+  total_matching: number;
+  returned_count: number;
+  truncated: boolean;
+  action_counts: AuditActionCountItem[];
+  top_actors: AuditActorCountItem[];
+  comparison_counts: AuditPeriodComparisonResponse | null;
+}
+
+export interface AppliedAuditFiltersResponse {
+  actions: string[];
+  actor: string | null;
+  resource_type: string | null;
+  document_query: string | null;
+  search_query: string | null;
+  date_from: string | null;
+  date_to: string | null;
+  comparison_date_from: string | null;
+  comparison_date_to: string | null;
+  sort_order: "desc" | "asc";
+  limit: number;
+  include_assistant_usage: boolean;
+}
+
+export interface AuditAssistantProviderMetadata {
+  provider: string;
+  model: string;
+  external_ai_enabled: boolean;
+  degraded: boolean;
+  mode: AuditAssistantProviderMode;
+}
+
+export interface AuditAssistantQueryResponse {
+  status: "answered" | "no_results" | "needs_clarification" | "out_of_scope";
+  summary: string;
+  highlights: AuditHighlightItem[];
+  limitations: string | null;
+  explanation_source:
+    | "ai"
+    | "deterministic_local"
+    | "deterministic_fallback"
+    | "system_guardrail";
+  applied_filters: AppliedAuditFiltersResponse;
+  aggregates: AuditAggregateSummaryResponse;
+  ambiguous_actors: string[];
+  events: AuditEventResponse[];
+  provider_metadata: AuditAssistantProviderMetadata;
+}
+
+export interface AuditAssistantPromptSuggestion {
+  label: string;
+  question: string;
+  category: string;
+}
+
+export interface AuditAssistantCapabilities {
+  actions: string[];
+  resource_types: string[];
+  max_question_length: number;
+  max_history_turns: number;
+  max_results_per_query: number;
+  max_lookback_days: number;
+  read_only: boolean;
+}
+
+export interface AuditAssistantSuggestionsResponse {
+  suggestions: AuditAssistantPromptSuggestion[];
+  capabilities: AuditAssistantCapabilities;
+  external_ai_enabled: boolean;
+  provider_mode: AuditAssistantProviderMode;
+  provider_label: string;
+  model_label: string;
+}
+
 export interface DocumentVersionResponse {
   id: string;
   version_number: number;
