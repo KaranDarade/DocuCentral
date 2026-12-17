@@ -20,12 +20,16 @@ def chunk_document_pages(
     overlap_chars: int = 150,
 ) -> list[TextChunk]:
     """Split parsed DocumentPage rows into overlapping, page-tracked chunks."""
+    if max_chars < 1:
+        raise ValueError("max_chars must be at least 1.")
+    if overlap_chars < 0 or overlap_chars >= max_chars:
+        raise ValueError("overlap_chars must satisfy 0 <= overlap_chars < max_chars.")
+
     chunks: list[TextChunk] = []
     idx = 0
-    step = max(100, max_chars - overlap_chars)
 
     for page in pages:
-        text = " ".join(page.extracted_text.split())
+        text = " ".join((page.extracted_text or "").split())
         if not text:
             continue
         pos = 0
@@ -48,6 +52,11 @@ def chunk_document_pages(
                 idx += 1
             if end >= len(text):
                 break
-            pos = pos + step
+            next_pos = max(pos + 1, end - overlap_chars)
+            if next_pos < end and overlap_chars > 0:
+                overlap_space = text.find(" ", next_pos, end)
+                if overlap_space != -1 and overlap_space + 1 > pos:
+                    next_pos = overlap_space + 1
+            pos = next_pos
 
     return chunks
