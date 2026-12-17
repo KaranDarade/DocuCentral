@@ -1,10 +1,11 @@
 """Database repository for processing_jobs and job_idempotency_keys."""
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -149,3 +150,56 @@ class JobRepository:
         )
         row = (await session.execute(stmt, {"org_id": str(organization_id)})).mappings().one()
         return {k: int(v or 0) for k, v in row.items()}
+
+    @staticmethod
+    async def cancel_document_pipeline_jobs(
+        session: AsyncSession,
+        *,
+        organization_id: UUID,
+        document_id: UUID,
+        job_types: Sequence[str],
+        reason: str = "Document archived; processing job cancelled.",
+    ) -> int:
+        """Cancel pending or claimed document-pipeline jobs cleanly under RLS.
+
+        Preserves completed and already-dead jobs, bumps fencing_token so any
+        in-flight worker holding an old claim cannot complete or extend leases,
+        and updates matching idempotency tombstones to 'dead'.
+        """
+        if not job_types:
+            return 0
+        now = datetime.now(UTC)
+        cancelled_keys = list(
+            (
+                await session.execute(
+                    update(ProcessingJob)
+                    .where(
+                        ProcessingJob.organization_id == organization_id,
+                        ProcessingJob.document_id == document_id,
+                        ProcessingJob.job_type.in_(tuple(job_types)),
+                        ProcessingJob.status.in_([JobStatus.PENDING, JobStatus.RUNNING]),
+                    )
+                    .values(
+                        status=JobStatus.DEAD,
+                        locked_by=None,
+                        lease_expires_at=None,
+                        fencing_token=ProcessingJob.fencing_token + 1,
+                        last_error=reason[:4000],
+                        updated_at=now,
+                    )
+                    .returning(ProcessingJob.idempotency_key)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if cancelled_keys:
+            await session.execute(
+                update(JobIdempotencyKey)
+                .where(
+                    JobIdempotencyKey.organization_id == organization_id,
+                    JobIdempotencyKey.idempotency_key.in_(cancelled_keys),
+                )
+                .values(status_snapshot=JobStatus.DEAD.value)
+            )
+        return len(cancelled_keys)

@@ -89,13 +89,20 @@ class DocumentRepository:
 
     @staticmethod
     async def get_document(
-        session: AsyncSession, *, organization_id: UUID, document_id: UUID
+        session: AsyncSession,
+        *,
+        organization_id: UUID,
+        document_id: UUID,
+        for_update: bool = False,
     ) -> Document | None:
         stmt = select(Document).where(
             Document.id == document_id,
             Document.organization_id == organization_id,
             Document.deleted_at.is_(None),
+            Document.status != DocumentStatus.ARCHIVED,
         )
+        if for_update:
+            stmt = stmt.with_for_update()
         return (await session.execute(stmt)).scalar_one_or_none()
 
     @staticmethod

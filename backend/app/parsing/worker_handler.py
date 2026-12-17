@@ -3,12 +3,13 @@
 import asyncio
 
 import structlog
-from sqlalchemy import delete, select
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.audit.service import AuditService
 from app.core.database import set_tenant_context
-from app.documents.models import Document, DocumentPage, DocumentStatus, DocumentVersion
+from app.documents.models import DocumentPage, DocumentStatus
+from app.documents.repository import DocumentRepository
 from app.organizations.lifecycle import (
     acquire_execution_lease,
     release_execution_lease,
@@ -41,29 +42,26 @@ async def handle_parse_document(
             holder_id=f"parse:{job.id}",
             ttl_seconds=execution_lease_ttl_seconds,
         )
-        doc = (
-            await db.execute(
-                select(Document).where(
-                    Document.id == job.document_id,
-                    Document.organization_id == job.organization_id,
-                )
-            )
-        ).scalar_one_or_none()
-        ver = (
-            await db.execute(
-                select(DocumentVersion).where(
-                    DocumentVersion.document_id == job.document_id,
-                    DocumentVersion.organization_id == job.organization_id,
-                    DocumentVersion.version_number == job.document_ver,
-                )
-            )
-        ).scalar_one_or_none()
+        doc = await DocumentRepository.get_document(
+            db,
+            organization_id=job.organization_id,
+            document_id=job.document_id,
+            for_update=True,
+        )
+        ver = await DocumentRepository.get_version(
+            db,
+            organization_id=job.organization_id,
+            document_id=job.document_id,
+            version_number=job.document_ver,
+        )
         if doc is None or ver is None:
             await db.rollback()
             await release_execution_lease(
                 session_factory, organization_id=job.organization_id, lease_id=lease_id
             )
-            raise NonRetryableJobError("Target document or version no longer exists.")
+            raise NonRetryableJobError(
+                "Target document or version no longer exists or is archived."
+            )
 
         doc.status = DocumentStatus.PARSING
         storage_key = ver.storage_key
@@ -88,25 +86,23 @@ async def handle_parse_document(
                 expected_generation=job.org_lifecycle_generation,
             )
             await set_tenant_context(db, job.organization_id)
-            doc = (
-                await db.execute(
-                    select(Document).where(
-                        Document.id == job.document_id,
-                        Document.organization_id == job.organization_id,
-                    )
-                )
-            ).scalar_one_or_none()
-            ver = (
-                await db.execute(
-                    select(DocumentVersion).where(
-                        DocumentVersion.document_id == job.document_id,
-                        DocumentVersion.organization_id == job.organization_id,
-                        DocumentVersion.version_number == job.document_ver,
-                    )
-                )
-            ).scalar_one_or_none()
+            doc = await DocumentRepository.get_document(
+                db,
+                organization_id=job.organization_id,
+                document_id=job.document_id,
+                for_update=True,
+            )
+            ver = await DocumentRepository.get_version(
+                db,
+                organization_id=job.organization_id,
+                document_id=job.document_id,
+                version_number=job.document_ver,
+            )
             if doc is None or ver is None:
-                return
+                await db.rollback()
+                raise NonRetryableJobError(
+                    "Target document or version no longer exists or was archived."
+                )
 
             await db.execute(
                 delete(DocumentPage).where(
