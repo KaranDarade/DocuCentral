@@ -3,10 +3,11 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.email import EmailProvider, get_email_provider
+from app.auth.email import EmailProvider, get_email_provider, mask_email
 from app.auth.models import Session, User
 from app.auth.repository import AuthRepository
 from app.core.config import Settings
@@ -19,6 +20,8 @@ from app.core.security import (
     verify_password,
 )
 from app.organizations.models import OrganizationMember
+
+logger = structlog.get_logger("docucentral.auth")
 
 
 class AuthService:
@@ -211,8 +214,22 @@ class AuthService:
             token_hash=hash_token(raw_token),
             expires_at=expires_at,
         )
+        # Commit token to PostgreSQL before dispatching external email.
+        await db.commit()
+
         reset_url = f"{self.settings.frontend_url}/reset-password?token={raw_token}"
-        await self.email_provider.send_password_reset(user.email, reset_url)
+        try:
+            await self.email_provider.send_password_reset(
+                user.email,
+                reset_url,
+                ttl_minutes=self.settings.password_reset_ttl_minutes,
+            )
+        except Exception as exc:
+            logger.error(
+                "password_reset_email_failed",
+                recipient=mask_email(user.email),
+                error_type=type(exc).__name__,
+            )
 
     async def confirm_password_reset(
         self, db: AsyncSession, *, raw_token: str, new_password: str
@@ -228,6 +245,16 @@ class AuthService:
 
         user.password_hash = hash_password(new_password)
         await AuthRepository.delete_all_user_sessions(db, user.id)
+        await db.commit()
+
+        try:
+            await self.email_provider.send_password_changed(user.email)
+        except Exception as exc:
+            logger.warning(
+                "password_changed_notification_failed",
+                recipient=mask_email(user.email),
+                error_type=type(exc).__name__,
+            )
 
     async def update_profile(self, db: AsyncSession, *, user: User, full_name: str) -> User:
         user.full_name = full_name.strip()
