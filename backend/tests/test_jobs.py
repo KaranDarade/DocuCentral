@@ -367,3 +367,235 @@ async def test_dead_letter_marks_doc_failed_and_maintenance_failure_logged(
     finally:
         stop_evt.set()
         await asyncio.wait_for(loop_task, timeout=5)
+
+
+@pytest.mark.parametrize(
+    ("job_type", "initial_doc_status", "expect_doc_failed", "expected_doc_status"),
+    [
+        ("parse_document", "uploaded", True, "failed"),
+        ("classify_extract", "parsed", True, "failed"),
+        ("index_document", "needs_review", True, "failed"),
+        ("index_document", "validated", False, "validated"),
+        ("deliver_webhook", "needs_review", False, "needs_review"),
+        ("dispatch_workflow_event", "uploaded", False, "uploaded"),
+    ],
+)
+async def test_dead_letter_document_status_isolation_by_job_type(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+    worker_session_factory: async_sessionmaker[AsyncSession],
+    job_type: str,
+    initial_doc_status: str,
+    expect_doc_failed: bool,
+    expected_doc_status: str,
+) -> None:
+    """Only document-pipeline job dead-letters mark non-terminal documents as failed."""
+    await client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": f"iso-{job_type}-{initial_doc_status}@example.com",
+            "full_name": "Isolation User",
+            "password": "Password123!",
+        },
+    )
+    org_id = (await client.post("/api/v1/organizations", json={"name": f"Iso {job_type}"})).json()[
+        "id"
+    ]
+    up = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={"file": ("isolation.txt", b"hello worker isolation", "text/plain")},
+    )
+    assert up.status_code == 201
+    doc_id = up.json()["id"]
+
+    # Clear the upload-enqueued parse_document job and set the target document status
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, uuid.UUID(org_id))
+        await db.execute(
+            text("DELETE FROM public.processing_jobs WHERE document_id = :d"),
+            {"d": doc_id},
+        )
+        await db.execute(
+            text("DELETE FROM public.job_idempotency_keys WHERE document_id = :d"),
+            {"d": doc_id},
+        )
+        await db.execute(
+            text(
+                "UPDATE public.documents "
+                "SET status = CAST(:st AS public.document_status), last_error = NULL "
+                "WHERE id = :d"
+            ),
+            {"st": initial_doc_status, "d": doc_id},
+        )
+        await db.commit()
+
+    enq = await client.post(
+        "/api/v1/jobs",
+        headers={"X-Organization-Id": org_id},
+        json={
+            "document_id": doc_id,
+            "document_ver": 1,
+            "job_type": job_type,
+            "content_sha256": f"iso-{job_type}-{initial_doc_status}",
+            "payload": {},
+        },
+    )
+    assert enq.status_code == 202
+
+    async def _perm_fail(job: object) -> None:
+        _ = job
+        raise NonRetryableJobError(f"Permanent failure in {job_type}")
+
+    worker = JobWorker(
+        worker_session_factory,
+        worker_id="iso-worker",
+        handlers={job_type: _perm_fail},
+    )
+    assert await worker.run_once(include_maintenance=False) == 1
+
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, uuid.UUID(org_id))
+        job_row = (
+            await db.execute(
+                text(
+                    "SELECT status::text, last_error FROM public.processing_jobs "
+                    "WHERE document_id = :d AND job_type = :jt"
+                ),
+                {"d": doc_id, "jt": job_type},
+            )
+        ).one()
+        assert job_row[0] == "dead"
+        assert f"Permanent failure in {job_type}" in (job_row[1] or "")
+
+        tombstone = (
+            await db.execute(
+                text(
+                    "SELECT status_snapshot FROM public.job_idempotency_keys "
+                    "WHERE document_id = :d AND job_type = :jt"
+                ),
+                {"d": doc_id, "jt": job_type},
+            )
+        ).scalar_one()
+        assert tombstone == "dead"
+
+        doc_row = (
+            await db.execute(
+                text("SELECT status::text, last_error FROM public.documents WHERE id = :d"),
+                {"d": doc_id},
+            )
+        ).one()
+        assert doc_row[0] == expected_doc_status
+        if expect_doc_failed:
+            assert f"Permanent failure in {job_type}" in (doc_row[1] or "")
+        else:
+            assert doc_row[1] is None
+
+
+async def test_retry_exhaustion_preserves_unrelated_job_and_webhook_isolation(
+    admin_session_factory: async_sessionmaker[AsyncSession],
+    worker_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Retry backoff, retry exhaustion dead-lettering, and non-document jobs work safely."""
+    org_id = uuid.uuid4()
+    synthetic_ref_id = uuid.uuid4()
+
+    async with admin_session_factory() as db:
+        await db.execute(
+            text(
+                "INSERT INTO public.organizations (id, name, slug) "
+                "VALUES (:oid, 'Retry Iso Org', 'retry-iso-org')"
+            ),
+            {"oid": str(org_id)},
+        )
+        await set_tenant_context(db, org_id)
+        await db.execute(
+            text(
+                "INSERT INTO public.job_idempotency_keys "
+                "(organization_id, idempotency_key, document_id, job_type, status_snapshot) "
+                "VALUES (:oid, 'noop-idem-1', :ref, 'noop', 'pending')"
+            ),
+            {"oid": str(org_id), "ref": str(synthetic_ref_id)},
+        )
+        await db.execute(
+            text(
+                "INSERT INTO public.processing_jobs "
+                "(organization_id, document_id, document_ver, job_type, idempotency_key, "
+                "status, attempts, max_attempts) "
+                "VALUES (:oid, :ref, 1, 'noop', 'noop-idem-1', 'pending', 0, 2)"
+            ),
+            {"oid": str(org_id), "ref": str(synthetic_ref_id)},
+        )
+        await db.commit()
+
+    async def _transient_boom(job: object) -> None:
+        _ = job
+        raise RuntimeError("Transient downstream outage")
+
+    worker = JobWorker(
+        worker_session_factory,
+        worker_id="retry-worker",
+        handlers={"noop": _transient_boom},
+    )
+
+    # Attempt 1 fails with retryable error -> pending backoff, tombstone still pending
+    assert await worker.run_once(include_maintenance=False) == 1
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, org_id)
+        row = (
+            await db.execute(
+                text(
+                    "SELECT status::text, attempts, last_error FROM public.processing_jobs "
+                    "WHERE idempotency_key = 'noop-idem-1'"
+                )
+            )
+        ).one()
+        assert row[0] == "pending"
+        assert row[1] == 1
+        assert "Transient downstream outage" in (row[2] or "")
+
+        snap = (
+            await db.execute(
+                text(
+                    "SELECT status_snapshot FROM public.job_idempotency_keys "
+                    "WHERE idempotency_key = 'noop-idem-1'"
+                )
+            )
+        ).scalar_one()
+        assert snap == "pending"
+
+        # Fast-forward backoff timer for attempt 2
+        await db.execute(
+            text(
+                "UPDATE public.processing_jobs SET run_at = :past "
+                "WHERE idempotency_key = 'noop-idem-1'"
+            ),
+            {"past": datetime.now(UTC) - timedelta(seconds=1)},
+        )
+        await db.commit()
+
+    # Attempt 2 exhausts max_attempts -> dead, tombstone dead, no documents touched
+    assert await worker.run_once(include_maintenance=False) == 1
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, org_id)
+        row2 = (
+            await db.execute(
+                text(
+                    "SELECT status::text, attempts, last_error FROM public.processing_jobs "
+                    "WHERE idempotency_key = 'noop-idem-1'"
+                )
+            )
+        ).one()
+        assert row2[0] == "dead"
+        assert row2[1] == 2
+        assert "Transient downstream outage" in (row2[2] or "")
+
+        snap2 = (
+            await db.execute(
+                text(
+                    "SELECT status_snapshot FROM public.job_idempotency_keys "
+                    "WHERE idempotency_key = 'noop-idem-1'"
+                )
+            )
+        ).scalar_one()
+        assert snap2 == "dead"

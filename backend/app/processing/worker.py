@@ -39,6 +39,14 @@ from app.storage.backend import get_storage_backend
 
 logger = structlog.get_logger("docucentral.worker")
 
+DOCUMENT_PIPELINE_JOB_TYPES: frozenset[str] = frozenset(
+    {
+        "parse_document",
+        "classify_extract",
+        "index_document",
+    }
+)
+
 
 class StaleLeaseError(RuntimeError):
     """Raised when a worker loses its fencing token / lease mid-execution."""
@@ -288,24 +296,25 @@ class JobWorker:
                     ),
                     {"org_id": str(job.organization_id), "idem_key": job.idempotency_key},
                 )
-                await session.execute(
-                    text(
-                        """
-                        UPDATE public.documents
-                        SET status = 'failed'::public.document_status,
-                            last_error = :err,
-                            updated_at = pg_catalog.now()
-                        WHERE id = :doc_id
-                          AND organization_id = :org_id
-                          AND status NOT IN ('approved', 'validated', 'archived')
-                        """
-                    ),
-                    {
-                        "err": error_msg[:4000],
-                        "doc_id": str(job.document_id),
-                        "org_id": str(job.organization_id),
-                    },
-                )
+                if job.job_type in DOCUMENT_PIPELINE_JOB_TYPES and job.document_id is not None:
+                    await session.execute(
+                        text(
+                            """
+                            UPDATE public.documents
+                            SET status = 'failed'::public.document_status,
+                                last_error = :err,
+                                updated_at = pg_catalog.now()
+                            WHERE id = :doc_id
+                              AND organization_id = :org_id
+                              AND status NOT IN ('approved', 'validated', 'archived')
+                            """
+                        ),
+                        {
+                            "err": error_msg[:4000],
+                            "doc_id": str(job.document_id),
+                            "org_id": str(job.organization_id),
+                        },
+                    )
                 logger.error(
                     "worker_job_dead",
                     job_id=job.id,
