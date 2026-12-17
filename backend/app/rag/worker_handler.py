@@ -10,7 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai.providers import AIProvider
 from app.core.database import set_tenant_context
-from app.documents.models import Document, DocumentPage
+from app.documents.models import DocumentPage
+from app.documents.repository import DocumentRepository
 from app.organizations.lifecycle import (
     acquire_execution_lease,
     release_execution_lease,
@@ -51,20 +52,17 @@ async def handle_index_document(
             holder_id=f"index:{job.id}",
             ttl_seconds=execution_lease_ttl_seconds,
         )
-        doc = (
-            await db.execute(
-                select(Document).where(
-                    Document.id == job.document_id,
-                    Document.organization_id == job.organization_id,
-                )
-            )
-        ).scalar_one_or_none()
+        doc = await DocumentRepository.get_document(
+            db,
+            organization_id=job.organization_id,
+            document_id=job.document_id,
+        )
         if doc is None:
             await db.rollback()
             await release_execution_lease(
                 session_factory, organization_id=job.organization_id, lease_id=lease_id
             )
-            raise NonRetryableJobError("Target document missing for indexing.")
+            raise NonRetryableJobError("Target document missing or archived for indexing.")
 
         pages = list(
             (
@@ -117,6 +115,17 @@ async def handle_index_document(
                 expected_generation=job.org_lifecycle_generation,
             )
             await set_tenant_context(db, job.organization_id)
+            doc = await DocumentRepository.get_document(
+                db,
+                organization_id=job.organization_id,
+                document_id=job.document_id,
+                for_update=True,
+            )
+            if doc is None:
+                await db.rollback()
+                raise NonRetryableJobError(
+                    "Target document no longer exists or was archived during indexing."
+                )
             await db.execute(
                 text(
                     "DELETE FROM public.document_chunks "

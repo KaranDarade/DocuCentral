@@ -11,7 +11,8 @@ from app.ai.providers import AIProvider
 from app.audit.service import AuditService
 from app.core.config import Settings
 from app.core.database import set_tenant_context
-from app.documents.models import Document, DocumentPage, DocumentStatus
+from app.documents.models import DocumentPage, DocumentStatus
+from app.documents.repository import DocumentRepository
 from app.eval.metrics import apply_temperature
 from app.eval.models import EvalRun
 from app.extraction.defaults import ensure_default_document_types
@@ -90,20 +91,17 @@ async def handle_classify_extract(
             holder_id=f"extract:{job.id}",
             ttl_seconds=settings.org_execution_lease_ttl_seconds,
         )
-        doc = (
-            await db.execute(
-                select(Document).where(
-                    Document.id == job.document_id,
-                    Document.organization_id == job.organization_id,
-                )
-            )
-        ).scalar_one_or_none()
+        doc = await DocumentRepository.get_document(
+            db,
+            organization_id=job.organization_id,
+            document_id=job.document_id,
+        )
         if doc is None:
             await db.rollback()
             await release_execution_lease(
                 session_factory, organization_id=job.organization_id, lease_id=lease_id
             )
-            raise NonRetryableJobError("Target document missing.")
+            raise NonRetryableJobError("Target document missing or archived.")
 
         pages = list(
             (
@@ -189,16 +187,15 @@ async def handle_classify_extract(
                 expected_generation=job.org_lifecycle_generation,
             )
             await set_tenant_context(db, job.organization_id)
-            doc = (
-                await db.execute(
-                    select(Document).where(
-                        Document.id == job.document_id,
-                        Document.organization_id == job.organization_id,
-                    )
-                )
-            ).scalar_one_or_none()
+            doc = await DocumentRepository.get_document(
+                db,
+                organization_id=job.organization_id,
+                document_id=job.document_id,
+                for_update=True,
+            )
             if doc is None:
-                return
+                await db.rollback()
+                raise NonRetryableJobError("Target document missing or was archived.")
 
             db.add(
                 AIRun(

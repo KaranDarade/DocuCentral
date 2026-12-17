@@ -23,6 +23,7 @@ from app.documents.models import Document, DocumentPage, DocumentStatus, Documen
 from app.documents.repository import DocumentRepository
 from app.processing.models import ProcessingJob, UploadIntentStatus
 from app.processing.repository import JobRepository
+from app.processing.worker import DOCUMENT_PIPELINE_JOB_TYPES
 from app.reviews.models import ReviewTask
 from app.storage.backend import LocalStorageBackend, StorageBackend, get_storage_backend
 from app.workflows.models import WorkflowRule
@@ -337,7 +338,10 @@ class DocumentService:
         db: AsyncSession, *, organization_id: UUID, actor: User, document_id: UUID
     ) -> None:
         doc = await DocumentRepository.get_document(
-            db, organization_id=organization_id, document_id=document_id
+            db,
+            organization_id=organization_id,
+            document_id=document_id,
+            for_update=True,
         )
         if doc is None:
             raise NotFoundError("Document not found.")
@@ -355,6 +359,13 @@ class DocumentService:
                 completed_by_user_id=actor.id,
                 completed_at=datetime.now(UTC),
             )
+        )
+        # Cancel pending or claimed document-pipeline jobs so workers cannot overwrite archive state
+        await JobRepository.cancel_document_pipeline_jobs(
+            db,
+            organization_id=organization_id,
+            document_id=doc.id,
+            job_types=sorted(DOCUMENT_PIPELINE_JOB_TYPES),
         )
         await AuditService.record(
             db,

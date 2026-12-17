@@ -249,6 +249,9 @@ class JobWorker:
     async def fail_job(self, job: ClaimedJob, *, error_msg: str, retryable: bool = True) -> None:
         """Transition job to pending (full-jitter backoff) or dead under RLS."""
         is_dead = (not retryable) or (job.attempts >= job.max_attempts)
+        updates_document = (
+            is_dead and job.job_type in DOCUMENT_PIPELINE_JOB_TYPES and job.document_id is not None
+        )
         new_status = "dead" if is_dead else "pending"
         if is_dead:
             next_run_at = datetime.now(UTC)
@@ -259,6 +262,20 @@ class JobWorker:
 
         async with self.session_factory() as session:
             await set_tenant_context(session, job.organization_id)
+            if updates_document:
+                # Lock parent documents row before processing_jobs to match delete_document order
+                await session.execute(
+                    text(
+                        """
+                        SELECT 1
+                        FROM public.documents
+                        WHERE id = :doc_id
+                          AND organization_id = :org_id
+                        FOR UPDATE
+                        """
+                    ),
+                    {"doc_id": str(job.document_id), "org_id": str(job.organization_id)},
+                )
             res = await session.execute(
                 text(
                     """
@@ -296,7 +313,7 @@ class JobWorker:
                     ),
                     {"org_id": str(job.organization_id), "idem_key": job.idempotency_key},
                 )
-                if job.job_type in DOCUMENT_PIPELINE_JOB_TYPES and job.document_id is not None:
+                if updates_document:
                     await session.execute(
                         text(
                             """
@@ -306,6 +323,7 @@ class JobWorker:
                                 updated_at = pg_catalog.now()
                             WHERE id = :doc_id
                               AND organization_id = :org_id
+                              AND deleted_at IS NULL
                               AND status NOT IN ('approved', 'validated', 'archived')
                             """
                         ),
@@ -375,26 +393,183 @@ class JobWorker:
                     job_id=job.id,
                     fencing_token=job.fencing_token,
                 )
-                cancel_state["lease_lost"] = True
-                work_task.cancel()
+                if work_task.cancel():
+                    cancel_state["lease_lost"] = True
                 return
+
+    async def _inspect_job_lease_state(self, job: ClaimedJob) -> str:
+        """Classify why a job lost ownership: 'archived', 'org_deactivating', or 'stale'."""
+        try:
+            async with self.session_factory() as session:
+                await set_tenant_context(session, job.organization_id)
+                row = (
+                    (
+                        await session.execute(
+                            text(
+                                """
+                                SELECT pj.status::text AS job_status,
+                                       pj.last_error AS job_last_error,
+                                       d.deleted_at AS doc_deleted_at,
+                                       d.status::text AS doc_status,
+                                       o.lifecycle_status AS org_lifecycle_status,
+                                       o.lifecycle_generation AS org_lifecycle_generation,
+                                       o.deactivated_at AS org_deactivated_at
+                                FROM public.processing_jobs AS pj
+                                LEFT JOIN public.documents AS d
+                                  ON d.id = pj.document_id
+                                 AND d.organization_id = pj.organization_id
+                                JOIN public.organizations AS o
+                                  ON o.id = pj.organization_id
+                                WHERE pj.id = :job_id
+                                  AND pj.organization_id = :org_id
+                                """
+                            ),
+                            {"job_id": job.id, "org_id": str(job.organization_id)},
+                        )
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
+                await session.rollback()
+        except Exception:
+            return "stale"
+
+        if row is None:
+            return "stale"
+        if (
+            job.job_type in DOCUMENT_PIPELINE_JOB_TYPES
+            and row["job_status"] == "dead"
+            and (row["doc_deleted_at"] is not None or row["doc_status"] == "archived")
+            and "archived" in str(row["job_last_error"] or "").lower()
+        ):
+            return "archived"
+        if (
+            row["org_deactivated_at"] is not None
+            or row["org_lifecycle_status"] != "active"
+            or int(row["org_lifecycle_generation"]) != job.org_lifecycle_generation
+        ):
+            return "org_deactivating"
+        return "stale"
+
+    async def _log_stale_lease(self, job: ClaimedJob, exc: StaleLeaseError) -> None:
+        """Inspect persisted state to distinguish archive cancellation from genuine lease loss."""
+        cause = await self._inspect_job_lease_state(job)
+        if cause == "archived":
+            logger.info(
+                "worker_job_cancelled_archived",
+                job_id=job.id,
+                job_type=job.job_type,
+                document_id=str(job.document_id),
+                fencing_token=job.fencing_token,
+            )
+            return
+
+        logger.warning(
+            "worker_job_stale_lease",
+            job_id=job.id,
+            job_type=job.job_type,
+            document_id=str(job.document_id),
+            fencing_token=job.fencing_token,
+            error=str(exc),
+        )
+
+    async def _handle_heartbeat_lease_loss(self, job: ClaimedJob) -> None:
+        """Handle expected heartbeat lease loss cleanly without crashing the worker loop."""
+        cause = await self._inspect_job_lease_state(job)
+        if cause == "archived":
+            logger.info(
+                "worker_job_cancelled_archived",
+                job_id=job.id,
+                job_type=job.job_type,
+                document_id=str(job.document_id),
+                fencing_token=job.fencing_token,
+            )
+            return
+        if cause == "org_deactivating":
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self.park_job_for_deactivation(job))
+            logger.info(
+                "worker_job_parked_org_deactivating",
+                job_id=job.id,
+                organization_id=str(job.organization_id),
+            )
+            return
+
+        logger.warning(
+            "worker_job_stale_lease",
+            job_id=job.id,
+            job_type=job.job_type,
+            document_id=str(job.document_id),
+            fencing_token=job.fencing_token,
+            error="Heartbeat failed to extend job lease.",
+        )
+
+    async def _await_cancelled_handler(
+        self, job: ClaimedJob, handler_task: asyncio.Task[None] | None
+    ) -> None:
+        """Cancel and await a child handler task, logging non-cancel cleanup exceptions."""
+        if handler_task is None:
+            return
+        if not handler_task.done():
+            handler_task.cancel()
+        try:
+            await handler_task
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            event = (
+                "worker_handler_cleanup_failed"
+                if handler_task.cancelling() > 0
+                else "worker_job_failed_before_cancellation"
+            )
+            logger.warning(
+                event,
+                job_id=job.id,
+                job_type=job.job_type,
+                document_id=str(job.document_id),
+                error_type=type(exc).__name__,
+            )
 
     async def process_one(self, job: ClaimedJob) -> None:
         """Execute a single claimed job with heartbeat and fencing protection."""
-        work_task = asyncio.current_task()
-        assert work_task is not None
+        outer_task = asyncio.current_task()
+        assert outer_task is not None
         cancel_state = {"lease_lost": False}
-        hb = asyncio.create_task(self._heartbeat_loop(job, work_task, cancel_state))
         handler = self.handlers.get(job.job_type)
+        handler_task: asyncio.Task[None] | None = None
+        hb: asyncio.Task[None] | None = None
         try:
             if handler is None:
                 raise NonRetryableJobError(f"No handler registered for job_type={job.job_type!r}")
-            await handler(job)
+
+            async def _run_handler() -> None:
+                await handler(job)
+
+            handler_task = asyncio.create_task(_run_handler())
+            hb = asyncio.create_task(self._heartbeat_loop(job, handler_task, cancel_state))
+            try:
+                await handler_task
+            except Exception as exc:
+                if handler_task.cancelling() == 0:
+                    raise
+                logger.warning(
+                    "worker_handler_cleanup_failed",
+                    job_id=job.id,
+                    job_type=job.job_type,
+                    document_id=str(job.document_id),
+                    error_type=type(exc).__name__,
+                )
+                handler_task = None
+                raise asyncio.CancelledError from exc
             await self.complete_job(job)
         except asyncio.CancelledError:
+            await self._await_cancelled_handler(job, handler_task)
+            if cancel_state["lease_lost"] and outer_task.cancelling() == 0:
+                await self._handle_heartbeat_lease_loss(job)
+                return
             if cancel_state["lease_lost"]:
                 with contextlib.suppress(Exception):
-                    await asyncio.shield(self.park_job_for_deactivation(job))
+                    await self._handle_heartbeat_lease_loss(job)
             raise
         except OrganizationDeactivatedError:
             logger.info(
@@ -411,8 +586,8 @@ class JobWorker:
                 job_generation=job.org_lifecycle_generation,
             )
             await self.fail_job(job, error_msg=str(exc), retryable=False)
-        except StaleLeaseError:
-            raise
+        except StaleLeaseError as exc:
+            await self._log_stale_lease(job, exc)
         except NonRetryableJobError as exc:
             logger.error(
                 "worker_job_failed_nonretryable",
@@ -435,9 +610,12 @@ class JobWorker:
             )
             await self.fail_job(job, error_msg=f"{type(exc).__name__}: {exc}", retryable=True)
         finally:
-            hb.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await hb
+            if hb is not None:
+                hb.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await hb
+            if handler_task is not None and not handler_task.done():
+                await self._await_cancelled_handler(job, handler_task)
 
     async def run_maintenance(self) -> None:
         """Run reaper, upload-intent storage reconciler, and retention cleanup."""
