@@ -83,23 +83,25 @@ async def handle_index_document(
         await db.commit()
 
     chunks = chunk_document_pages(pages)
-    if not chunks:
-        await release_execution_lease(
-            session_factory, organization_id=job.organization_id, lease_id=lease_id
-        )
-        return
+    embed_provider = getattr(ai_provider, "embed_provider_name", ai_provider.provider_name)
+    embed_model = getattr(ai_provider, "embed_model_name", ai_provider.model_name)
+    expected_dim = 768
+    deleted_stale_chunks = 0
 
     try:
-        embeddings = await ai_provider.embed_texts([c.content for c in chunks])
-        expected_dim = 768
-        for vec in embeddings:
-            if len(vec) != expected_dim:
+        embeddings: list[list[float]] = []
+        if chunks:
+            embeddings = await ai_provider.embed_texts([c.content for c in chunks])
+            if len(embeddings) != len(chunks):
                 raise NonRetryableJobError(
-                    f"Embedding dimension mismatch: expected {expected_dim}, got {len(vec)}."
+                    f"Embedding count mismatch: expected {len(chunks)}, got {len(embeddings)}."
                 )
+            for vec in embeddings:
+                if len(vec) != expected_dim:
+                    raise NonRetryableJobError(
+                        f"Embedding dimension mismatch: expected {expected_dim}, got {len(vec)}."
+                    )
 
-        embed_provider = getattr(ai_provider, "embed_provider_name", ai_provider.provider_name)
-        embed_model = getattr(ai_provider, "embed_model_name", ai_provider.model_name)
         chunk_meta_json = json.dumps(
             {
                 "embedding_provider": embed_provider,
@@ -126,7 +128,7 @@ async def handle_index_document(
                 raise NonRetryableJobError(
                     "Target document no longer exists or was archived during indexing."
                 )
-            await db.execute(
+            del_res = await db.execute(
                 text(
                     "DELETE FROM public.document_chunks "
                     "WHERE organization_id = :org_id AND document_id = :doc_id "
@@ -134,6 +136,7 @@ async def handle_index_document(
                 ),
                 {"org_id": job.organization_id, "doc_id": job.document_id, "ver": job.document_ver},
             )
+            deleted_stale_chunks = int(del_res.rowcount or 0)  # type: ignore[attr-defined]
 
             for chunk, vec in zip(chunks, embeddings, strict=True):
                 chunk_id = uuid.uuid4()
@@ -200,6 +203,7 @@ async def handle_index_document(
         "document_indexed_for_rag",
         document_id=str(job.document_id),
         chunk_count=len(chunks),
+        deleted_stale_chunks=deleted_stale_chunks,
         pgvector=pgvec,
         embedding_provider=embed_provider,
         embedding_model=embed_model,

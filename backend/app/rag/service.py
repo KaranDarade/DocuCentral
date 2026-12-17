@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import math
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -37,6 +38,71 @@ from app.rag.worker_handler import _vector_literal, has_pgvector_extension
 logger = structlog.get_logger("docucentral.rag")
 
 RAG_VECTOR_DIM = 768
+MIN_DENSE_SIMILARITY = 0.25
+_INSUFFICIENT_EVIDENCE_ANSWER = (
+    "Insufficient evidence: no relevant indexed passages were found for this question."
+)
+_INSUFFICIENT_EVIDENCE_PHRASES = (
+    "insufficient evidence",
+    "not enough evidence",
+    "no matching indexed passages",
+    "no relevant indexed passages",
+    "not stated in the provided",
+    "not mentioned in the provided",
+    "cannot determine from the provided",
+    "do not contain information",
+    "do not contain enough information",
+)
+
+
+def _extract_citation_indices(answer_text: str) -> list[int]:
+    """Return unique cited [n] / [Cn] passage numbers in first-seen order."""
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for raw in re.findall(r"\[C?(\d+)\]", answer_text, flags=re.IGNORECASE):
+        idx = int(raw)
+        if idx not in seen:
+            seen.add(idx)
+            ordered.append(idx)
+    return ordered
+
+
+def _is_insufficient_evidence_answer(answer_text: str) -> bool:
+    """Detect explicit model abstention phrases indicating inadequate evidence."""
+    lowered = " ".join(answer_text.lower().split())
+    return any(phrase in lowered for phrase in _INSUFFICIENT_EVIDENCE_PHRASES)
+
+
+def _validate_citations_for_answer(
+    answer_text: str, candidate_citations: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Keep only cited in-range passages unless the answer states insufficient evidence."""
+    if not candidate_citations:
+        invalid = _extract_citation_indices(answer_text)
+        return [], {
+            "insufficient_evidence": True,
+            "invalid_citation_indices": invalid,
+            "unreferenced_candidate_count": 0,
+        }
+
+    by_index = {int(cit["index"]): cit for cit in candidate_citations}
+    cited_indices = _extract_citation_indices(answer_text)
+    valid_indices = [idx for idx in cited_indices if idx in by_index]
+    invalid_indices = [idx for idx in cited_indices if idx not in by_index]
+
+    if _is_insufficient_evidence_answer(answer_text) or not valid_indices:
+        return [], {
+            "insufficient_evidence": True,
+            "invalid_citation_indices": invalid_indices,
+            "unreferenced_candidate_count": len(candidate_citations),
+        }
+
+    validated = [by_index[idx] for idx in valid_indices]
+    return validated, {
+        "insufficient_evidence": False,
+        "invalid_citation_indices": invalid_indices,
+        "unreferenced_candidate_count": len(candidate_citations) - len(validated),
+    }
 
 
 @dataclass(frozen=True)
@@ -143,6 +209,7 @@ class RAGService:
         top_k: int = 6,
         query_embedding: list[float] | None = None,
         validate_scope: bool = True,
+        min_dense_similarity: float = MIN_DENSE_SIMILARITY,
     ) -> list[RetrievedChunk]:
         if validate_scope and document_ids:
             document_ids = await RAGService.validate_document_scope(
@@ -188,9 +255,12 @@ class RAGService:
                                    c.search_vector, websearch_to_tsquery('english', :q)
                                ) AS rank
                         FROM public.document_chunks AS c
-                        JOIN public.documents AS d ON d.id = c.document_id
+                        JOIN public.documents AS d
+                          ON d.id = c.document_id
+                         AND d.organization_id = c.organization_id
                         WHERE c.organization_id = :org_id
                           AND d.deleted_at IS NULL
+                          AND c.version_number = d.current_version
                           AND c.search_vector @@ websearch_to_tsquery('english', :q)
                           AND (:has_filter = false OR c.document_id = ANY(:doc_ids))
                         ORDER BY rank DESC
@@ -219,9 +289,12 @@ class RAGService:
                                    c.page_number, c.content,
                                    1.0 - (c.embedding <=> CAST(:qvec AS vector)) AS sim
                             FROM public.document_chunks AS c
-                            JOIN public.documents AS d ON d.id = c.document_id
+                            JOIN public.documents AS d
+                              ON d.id = c.document_id
+                             AND d.organization_id = c.organization_id
                             WHERE c.organization_id = :org_id
                               AND d.deleted_at IS NULL
+                              AND c.version_number = d.current_version
                               AND c.embedding IS NOT NULL
                               AND (
                                   (c.metadata_json->>'embedding_model') IS NULL
@@ -240,6 +313,7 @@ class RAGService:
                 )
                 .mappings()
                 .all()
+                if float(r["sim"]) >= min_dense_similarity
             ]
         elif q_vec:
             candidates = (
@@ -250,9 +324,12 @@ class RAGService:
                             SELECT c.id, c.document_id, d.title AS doc_title, c.page_number,
                                    c.content, c.embedding_arr
                             FROM public.document_chunks AS c
-                            JOIN public.documents AS d ON d.id = c.document_id
+                            JOIN public.documents AS d
+                              ON d.id = c.document_id
+                             AND d.organization_id = c.organization_id
                             WHERE c.organization_id = :org_id
                               AND d.deleted_at IS NULL
+                              AND c.version_number = d.current_version
                               AND c.embedding_arr IS NOT NULL
                               AND (
                                   (c.metadata_json->>'embedding_model') IS NULL
@@ -274,7 +351,8 @@ class RAGService:
             scored = []
             for row in candidates:
                 sim = _cosine(q_vec, list(row["embedding_arr"]))
-                scored.append({**dict(row), "sim": sim})
+                if sim >= min_dense_similarity:
+                    scored.append({**dict(row), "sim": sim})
             scored.sort(key=lambda x: float(x["sim"]), reverse=True)
             dense_rows = scored[: max(top_k * 3, 12)]
 
@@ -536,9 +614,16 @@ class RAGService:
         stream_status = "completed"
         stream_error: str | None = None
         hits: list[RetrievedChunk] = []
+        candidate_citations: list[dict[str, Any]] = []
         citations_payload: list[dict[str, Any]] = []
+        citation_diag: dict[str, Any] = {
+            "insufficient_evidence": False,
+            "invalid_citation_indices": [],
+            "unreferenced_candidate_count": 0,
+        }
         user_prompt = question.strip()
         persist_outcome_needed = False
+        generation_skipped = False
 
         consumer_task = asyncio.current_task()
         lease_state = {"lost": False}
@@ -588,45 +673,54 @@ class RAGService:
                 )
                 await db.commit()
 
-            citations_payload = [
-                {
-                    "index": i,
-                    "chunk_id": str(h.chunk_id),
-                    "document_id": str(h.document_id),
-                    "document_title": h.document_title,
-                    "page_number": h.page_number,
-                    "excerpt": h.content[:280],
-                    "score": h.score,
-                }
-                for i, h in enumerate(hits, start=1)
-            ]
-
-            context_lines = "\n".join(
-                f"[C{i}] ({h.document_title}, p.{h.page_number}): {h.content}"
-                for i, h in enumerate(hits, start=1)
-            )
-            system_prompt = (
-                "You are DocuCentral Document Assistant. Answer strictly from the provided sources "
-                "and cite passage numbers like [1], [2]. If insufficient evidence, say so."
-            )
-            user_prompt = f"Sources:\n{context_lines}\n\nQuestion: {question.strip()}"
-
-            # Network Phase: zero DB connections held while streaming tokens
-            persist_outcome_needed = True
-            stream_fn = getattr(ai_provider, "stream_with_usage", None)
-            if callable(stream_fn):
-                iterator = stream_fn(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    usage_out=usage_out,
-                )
+            if not hits:
+                persist_outcome_needed = True
+                generation_skipped = True
+                chunks_text.append(_INSUFFICIENT_EVIDENCE_ANSWER)
+                chunk_data = json.dumps({"delta": _INSUFFICIENT_EVIDENCE_ANSWER})
+                yield f"event: chunk\ndata: {chunk_data}\n\n"
             else:
-                iterator = ai_provider.generate_stream(
-                    system_prompt=system_prompt, user_prompt=user_prompt
+                candidate_citations = [
+                    {
+                        "index": i,
+                        "chunk_id": str(h.chunk_id),
+                        "document_id": str(h.document_id),
+                        "document_title": h.document_title,
+                        "page_number": h.page_number,
+                        "excerpt": h.content[:280],
+                        "score": h.score,
+                    }
+                    for i, h in enumerate(hits, start=1)
+                ]
+
+                context_lines = "\n".join(
+                    f"[C{i}] ({h.document_title}, p.{h.page_number}): {h.content}"
+                    for i, h in enumerate(hits, start=1)
                 )
-            async for delta in iterator:
-                chunks_text.append(delta)
-                yield f"event: chunk\ndata: {json.dumps({'delta': delta})}\n\n"
+                system_prompt = (
+                    "You are DocuCentral Document Assistant. Answer strictly from the provided "
+                    "sources and cite supporting passage numbers like [1], [2]. If the provided "
+                    "sources lack sufficient evidence, state clearly that there is insufficient "
+                    "evidence and do not invent facts or citations."
+                )
+                user_prompt = f"Sources:\n{context_lines}\n\nQuestion: {question.strip()}"
+
+                # Network Phase: zero DB connections held while streaming tokens
+                persist_outcome_needed = True
+                stream_fn = getattr(ai_provider, "stream_with_usage", None)
+                if callable(stream_fn):
+                    iterator = stream_fn(
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        usage_out=usage_out,
+                    )
+                else:
+                    iterator = ai_provider.generate_stream(
+                        system_prompt=system_prompt, user_prompt=user_prompt
+                    )
+                async for delta in iterator:
+                    chunks_text.append(delta)
+                    yield f"event: chunk\ndata: {json.dumps({'delta': delta})}\n\n"
         except asyncio.CancelledError:
             stream_status = "cancelled"
             stream_error = (
@@ -654,6 +748,9 @@ class RAGService:
 
             if persist_outcome_needed:
                 full_answer = "".join(chunks_text).strip()
+                citations_payload, citation_diag = _validate_citations_for_answer(
+                    full_answer, candidate_citations
+                )
                 latency_ms = max(1, int((time.perf_counter() - t0) * 1000))
                 prompt_tokens = usage_out.get("prompt_tokens", max(1, len(user_prompt) // 4))
                 completion_tokens = usage_out.get(
@@ -715,7 +812,11 @@ class RAGService:
                                 prompt_tokens=prompt_tokens,
                                 completion_tokens=completion_tokens,
                                 latency_ms=latency_ms,
-                                raw_response_json={"citation_count": len(citations_payload)},
+                                raw_response_json={
+                                    "citation_count": len(citations_payload),
+                                    "generation_skipped": generation_skipped,
+                                    **citation_diag,
+                                },
                                 error_message=stream_error[:1000] if stream_error else None,
                             )
                         )
@@ -736,6 +837,12 @@ class RAGService:
                     )
                 )
 
-        done_data = json.dumps({"message_id": str(msg_id), "content": "".join(chunks_text).strip()})
+        done_data = json.dumps(
+            {
+                "message_id": str(msg_id),
+                "content": "".join(chunks_text).strip(),
+                "insufficient_evidence": bool(citation_diag["insufficient_evidence"]),
+            }
+        )
         yield f"event: citations\ndata: {json.dumps({'citations': citations_payload})}\n\n"
         yield f"event: done\ndata: {done_data}\n\n"

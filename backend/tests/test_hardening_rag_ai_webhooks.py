@@ -246,6 +246,28 @@ async def test_rag_streaming_releases_db_pool_under_concurrent_slow_streams(
             },
         )
         org_id = (await ac.post("/api/v1/organizations", json={"name": "Pool Org"})).json()["id"]
+        up = await ac.post(
+            "/api/v1/documents",
+            headers={"X-Organization-Id": org_id},
+            files={
+                "file": ("pool.txt", b"Question 0 1 2 3 pool concurrency clause.", "text/plain")
+            },
+        )
+        assert up.status_code == 201
+        doc_id = up.json()["id"]
+        async with app.state.db.session_factory() as db:
+            await set_tenant_context(db, uuid.UUID(org_id))
+            await db.execute(
+                text(
+                    "INSERT INTO public.document_chunks "
+                    "(id, organization_id, document_id, version_number, page_number, "
+                    "chunk_index, content, token_count) "
+                    "VALUES (:cid, :org_id, :doc_id, 1, 1, 0, "
+                    "'Question 0 1 2 3 Failing pool concurrency reference clause.', 10)"
+                ),
+                {"cid": uuid.uuid4(), "org_id": uuid.UUID(org_id), "doc_id": uuid.UUID(doc_id)},
+            )
+            await db.commit()
         conv = (
             await ac.post(
                 "/api/v1/conversations",

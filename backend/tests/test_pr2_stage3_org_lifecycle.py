@@ -43,6 +43,35 @@ async def _register(client: AsyncClient, *, email: str, full_name: str) -> str:
     return str(res.json()["user"]["id"])
 
 
+async def _seed_matching_rag_chunk(
+    client: AsyncClient,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    org_id: str,
+    content: str,
+) -> None:
+    up = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={"file": ("stream-fixture.txt", content.encode("utf-8"), "text/plain")},
+    )
+    assert up.status_code == 201, up.text
+    org_uuid = uuid.UUID(org_id)
+    doc_uuid = uuid.UUID(up.json()["id"])
+    async with session_factory() as db:
+        await set_tenant_context(db, org_uuid)
+        await db.execute(
+            text(
+                "INSERT INTO public.document_chunks "
+                "(id, organization_id, document_id, version_number, page_number, "
+                "chunk_index, content, token_count) "
+                "VALUES (:cid, :org_id, :doc_id, 1, 1, 0, :content, 8)"
+            ),
+            {"cid": uuid.uuid4(), "org_id": org_uuid, "doc_id": doc_uuid, "content": content},
+        )
+        await db.commit()
+
+
 async def test_org_lifecycle_permissions_validation_and_duplicate_name_protection(
     client: AsyncClient,
     admin_session_factory: async_sessionmaker[AsyncSession],
@@ -303,6 +332,12 @@ async def test_active_rag_stream_drains_cleanly_before_deactivation_completes(
     org = (await client.post("/api/v1/organizations", json={"name": "RAG Drain Org"})).json()
     org_id = org["id"]
     org_uuid = uuid.UUID(org_id)
+    await _seed_matching_rag_chunk(
+        client,
+        app_session_factory,
+        org_id=org_id,
+        content="Test active stream drain reference passage.",
+    )
 
     conv_res = await client.post(
         "/api/v1/conversations",
@@ -575,6 +610,12 @@ async def test_rag_stream_lease_renews_past_ttl_and_blocks_deactivation_until_do
     org = (await client.post("/api/v1/organizations", json={"name": "RAG TTL Org"})).json()
     org_id = org["id"]
     org_uuid = uuid.UUID(org_id)
+    await _seed_matching_rag_chunk(
+        client,
+        app_session_factory,
+        org_id=org_id,
+        content="Test >TTL stream protection reference passage.",
+    )
 
     conv_res = await client.post(
         "/api/v1/conversations",
