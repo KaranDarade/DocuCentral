@@ -40,7 +40,7 @@ describe("Auth forms", () => {
     const pwInput = screen.getByLabelText("Password") as HTMLInputElement;
     expect(pwInput.type).toBe("password");
     await user.type(pwInput, "MySecret123!");
-    const toggleBtn = screen.getByRole("button", { name: /show password/i });
+    const toggleBtn = screen.getAllByRole("button", { name: /show password/i })[0];
     expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
     await user.click(toggleBtn);
     expect(pwInput.type).toBe("text");
@@ -112,7 +112,7 @@ describe("Auth forms", () => {
     const newPw = screen.getByLabelText("New Password") as HTMLInputElement;
     expect(newPw.type).toBe("password");
     await user.type(newPw, "StrongResetPass123!");
-    const toggleBtn = screen.getByRole("button", { name: /show password/i });
+    const toggleBtn = screen.getAllByRole("button", { name: /show password/i })[0];
     toggleBtn.focus();
     await user.keyboard("{Enter}");
     expect(newPw.type).toBe("text");

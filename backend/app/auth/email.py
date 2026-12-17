@@ -70,18 +70,53 @@ def _render_docucentral_email_html(
     )
 
 
-def _build_password_reset_content(reset_url: str) -> tuple[str, str, str]:
+def mask_email(email: str) -> str:
+    """Mask an email address for safe structured logging (e.g. j***@example.com)."""
+    cleaned = email.strip()
+    if "@" not in cleaned:
+        return "***"
+    local, domain = cleaned.split("@", 1)
+    prefix = local[:1] if local else "*"
+    return f"{prefix}***@{domain}"
+
+
+def _build_password_reset_content(reset_url: str, *, ttl_minutes: int = 20) -> tuple[str, str, str]:
     subject = "Reset your DocuCentral password"
     body = (
         "A password reset was requested for your DocuCentral account.\n\n"
-        f"Reset link: {reset_url}\n\n"
+        f"Reset link: {reset_url}\n"
+        f"This link expires in {ttl_minutes} minutes.\n\n"
         "If you did not request this, you can safely ignore this message."
     )
     html_body = _render_docucentral_email_html(
         heading=subject,
-        intro="A password reset was requested for your DocuCentral account.",
+        intro=(
+            "A password reset was requested for your DocuCentral account. "
+            f"This link expires in {ttl_minutes} minutes."
+        ),
         cta_label="Reset Password",
         cta_url=reset_url,
+    )
+    return subject, body, html_body
+
+
+def _build_password_changed_content() -> tuple[str, str, str]:
+    subject = "Your DocuCentral password was changed"
+    body = (
+        "Your DocuCentral account password was recently changed.\n\n"
+        "If you made this change, no further action is needed.\n"
+        "If you did not initiate this change, please contact your administrator "
+        "immediately and reset your password."
+    )
+    html_body = _render_docucentral_email_html(
+        heading=subject,
+        intro=(
+            "Your DocuCentral account password was recently changed. "
+            "If you did not initiate this change, please contact your administrator "
+            "immediately and reset your password."
+        ),
+        cta_label="Sign in to DocuCentral",
+        cta_url="/login",
     )
     return subject, body, html_body
 
@@ -109,7 +144,11 @@ def _build_organization_invite_content(
 class EmailProvider(Protocol):
     """Protocol for transactional email delivery (console in dev, SMTP in prod)."""
 
-    async def send_password_reset(self, to_email: str, reset_url: str) -> None: ...
+    async def send_password_reset(
+        self, to_email: str, reset_url: str, *, ttl_minutes: int = 20
+    ) -> None: ...
+
+    async def send_password_changed(self, to_email: str) -> None: ...
 
     async def send_organization_invite(
         self,
@@ -130,8 +169,10 @@ class ConsoleEmailProvider:
     def __init__(self, *, max_messages: int = DEV_OUTBOX_MAX_MESSAGES) -> None:
         self.outbox: deque[EmailMessage] = deque(maxlen=max_messages)
 
-    async def send_password_reset(self, to_email: str, reset_url: str) -> None:
-        subject, body, html_body = _build_password_reset_content(reset_url)
+    async def send_password_reset(
+        self, to_email: str, reset_url: str, *, ttl_minutes: int = 20
+    ) -> None:
+        subject, body, html_body = _build_password_reset_content(reset_url, ttl_minutes=ttl_minutes)
         self.outbox.append(
             EmailMessage(
                 to=to_email,
@@ -143,7 +184,22 @@ class ConsoleEmailProvider:
                 html_body=html_body,
             )
         )
-        logger.info("password_reset_dispatched", recipient=to_email, provider="console")
+        logger.info("password_reset_dispatched", recipient=mask_email(to_email), provider="console")
+
+    async def send_password_changed(self, to_email: str) -> None:
+        subject, body, html_body = _build_password_changed_content()
+        self.outbox.append(
+            EmailMessage(
+                to=to_email,
+                subject=subject,
+                kind="password_changed",
+                body=body,
+                html_body=html_body,
+            )
+        )
+        logger.info(
+            "password_changed_dispatched", recipient=mask_email(to_email), provider="console"
+        )
 
     async def send_organization_invite(
         self,
@@ -170,7 +226,7 @@ class ConsoleEmailProvider:
         )
         logger.info(
             "organization_invite_dispatched",
-            recipient=to_email,
+            recipient=mask_email(to_email),
             role=role,
             provider="console",
         )
@@ -198,8 +254,8 @@ class SMTPEmailProvider:
         body: str,
         html_body: str | None = None,
     ) -> None:
-        if not self.settings.smtp_host:
-            raise RuntimeError("SMTP host is not configured.")
+        if not self.settings.smtp_host or not self.settings.smtp_from_email.strip():
+            raise RuntimeError("SMTP host and sender address must be configured.")
         msg = MIMEEMessage()
         msg["From"] = self.settings.smtp_from_email
         msg["To"] = to_email
@@ -215,8 +271,10 @@ class SMTPEmailProvider:
                 smtp.login(self.settings.smtp_username, self.settings.smtp_password)
             smtp.send_message(msg)
 
-    async def send_password_reset(self, to_email: str, reset_url: str) -> None:
-        subject, body, html_body = _build_password_reset_content(reset_url)
+    async def send_password_reset(
+        self, to_email: str, reset_url: str, *, ttl_minutes: int = 20
+    ) -> None:
+        subject, body, html_body = _build_password_reset_content(reset_url, ttl_minutes=ttl_minutes)
         await asyncio.to_thread(
             self._send_sync,
             to_email=to_email,
@@ -224,7 +282,18 @@ class SMTPEmailProvider:
             body=body,
             html_body=html_body,
         )
-        logger.info("password_reset_dispatched", recipient=to_email, provider="smtp")
+        logger.info("password_reset_dispatched", recipient=mask_email(to_email), provider="smtp")
+
+    async def send_password_changed(self, to_email: str) -> None:
+        subject, body, html_body = _build_password_changed_content()
+        await asyncio.to_thread(
+            self._send_sync,
+            to_email=to_email,
+            subject=subject,
+            body=body,
+            html_body=html_body,
+        )
+        logger.info("password_changed_dispatched", recipient=mask_email(to_email), provider="smtp")
 
     async def send_organization_invite(
         self,
@@ -248,7 +317,7 @@ class SMTPEmailProvider:
         )
         logger.info(
             "organization_invite_dispatched",
-            recipient=to_email,
+            recipient=mask_email(to_email),
             role=role,
             provider="smtp",
         )
