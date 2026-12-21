@@ -88,6 +88,17 @@ jobs:
           TEST_WORKER_DATABASE_URL: postgresql+asyncpg://docucentral_worker:wrk_pw@127.0.0.1:5432/docucentral_test
         run: uv run pytest -v --tb=short
 
+      - name: Verify production runtime dependencies (--no-dev)
+        run: |
+          uv sync --frozen --no-dev --no-install-project
+          uv run --no-sync python -c "import httpx, app.main, app.processing.worker"
+
+      - name: Verify backend Docker image (--no-dev)
+        working-directory: .
+        run: |
+          docker build -t docucentral-backend:ci-test ./backend
+          docker run --rm docucentral-backend:ci-test python -c "import httpx, app.main, app.processing.worker"
+
       - name: Audit Python dependencies for known vulnerabilities
         run: uv run pip-audit
 

@@ -7,7 +7,9 @@ from urllib.parse import unquote, urlparse
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_LOCAL_DEV_ENVS = frozenset({"development", "dev", "local", "test"})
 _DEPLOYED_ENVS = frozenset({"production", "prod", "staging", "stage"})
+_SUPPORTED_APP_ENVS = _LOCAL_DEV_ENVS | _DEPLOYED_ENVS
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _KNOWN_DEV_SECRETS = frozenset(
     {
@@ -277,17 +279,26 @@ class Settings(BaseSettings):
             and not (self.smtp_password and self.smtp_password.strip())
         ):
             raise ValueError("SMTP_PASSWORD is required when SMTP_USERNAME is set.")
+        if self.email_provider.lower().strip() == "smtp" and not self.smtp_use_tls:
+            raise ValueError(
+                "SMTP_USE_TLS must be true in production/staging when EMAIL_PROVIDER=smtp."
+            )
 
     @model_validator(mode="after")
     def _validate_provider_requirements(self) -> "Settings":
         env = self.app_env.lower().strip()
-        if env == "development" and (
+        if env not in _SUPPORTED_APP_ENVS:
+            raise ValueError(
+                f"Unsupported APP_ENV: {self.app_env!r}. "
+                f"Must be one of {sorted(_SUPPORTED_APP_ENVS)}."
+            )
+        if env in {"development", "dev", "local"} and (
             self.session_cookie_secure
             or self._is_remote_https_url(self.frontend_url)
             or any(self._is_remote_https_url(o) for o in self.cors_origins)
         ):
             raise ValueError(
-                "APP_ENV cannot be 'development' when SESSION_COOKIE_SECURE=true or non-local "
+                f"APP_ENV cannot be {env!r} when SESSION_COOKIE_SECURE=true or non-local "
                 "https:// origins (FRONTEND_URL / CORS_ORIGINS) are configured."
             )
 
@@ -354,6 +365,24 @@ class Settings(BaseSettings):
                 "AUDIT_ASSISTANT_HARD_MAX_LOOKBACK_DAYS must be >= "
                 "AUDIT_ASSISTANT_MAX_LOOKBACK_DAYS."
             )
+        for raw_cidr in self.trusted_proxy_cidrs:
+            cleaned = raw_cidr.strip()
+            if not cleaned:
+                raise ValueError("TRUSTED_PROXY_CIDRS entries cannot be empty.")
+            try:
+                net = ipaddress.ip_network(cleaned, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid CIDR in TRUSTED_PROXY_CIDRS: {raw_cidr!r}.") from exc
+            if (
+                net.prefixlen == 0
+                or (net.version == 4 and net.prefixlen < 8)
+                or (net.version == 6 and net.prefixlen < 7)
+            ):
+                raise ValueError(
+                    "TRUSTED_PROXY_CIDRS cannot allow wildcard or overly broad "
+                    f"network {raw_cidr!r}."
+                )
+
         for raw_cidr in self.audit_assistant_trusted_ollama_cidrs:
             cleaned = raw_cidr.strip()
             if not cleaned:
