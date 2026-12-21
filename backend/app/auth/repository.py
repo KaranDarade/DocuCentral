@@ -13,13 +13,21 @@ class AuthRepository:
     """Data-access layer for auth entities."""
 
     @staticmethod
-    async def get_user_by_email(session: AsyncSession, email: str) -> User | None:
+    async def get_user_by_email(
+        session: AsyncSession, email: str, *, for_update: bool = False
+    ) -> User | None:
         stmt = select(User).where(User.email == email.lower())
+        if for_update:
+            stmt = stmt.with_for_update()
         return (await session.execute(stmt)).scalar_one_or_none()
 
     @staticmethod
-    async def get_user_by_id(session: AsyncSession, user_id: UUID) -> User | None:
+    async def get_user_by_id(
+        session: AsyncSession, user_id: UUID, *, for_update: bool = False
+    ) -> User | None:
         stmt = select(User).where(User.id == user_id)
+        if for_update:
+            stmt = stmt.with_for_update()
         return (await session.execute(stmt)).scalar_one_or_none()
 
     @staticmethod
@@ -55,8 +63,8 @@ class AuthRepository:
             user_id=user_id,
             token_hash=token_hash,
             active_organization_id=active_organization_id,
-            ip_address=ip_address,
-            user_agent=user_agent,
+            ip_address=ip_address[:64] if ip_address is not None else None,
+            user_agent=user_agent[:512] if user_agent is not None else None,
             idle_expires_at=idle_expires_at,
             absolute_expires_at=absolute_expires_at,
         )
@@ -111,8 +119,9 @@ class AuthRepository:
         )
 
     @staticmethod
-    async def delete_session_by_id(session: AsyncSession, session_id: UUID) -> None:
-        await session.execute(delete(Session).where(Session.id == session_id))
+    async def delete_session_by_id(session: AsyncSession, session_id: UUID) -> int:
+        res = await session.execute(delete(Session).where(Session.id == session_id))
+        return int(res.rowcount or 0)  # type: ignore[attr-defined]
 
     @staticmethod
     async def delete_all_user_sessions(session: AsyncSession, user_id: UUID) -> None:
@@ -143,6 +152,19 @@ class AuthRepository:
         session.add(prt)
         await session.flush()
         return prt
+
+    @staticmethod
+    async def get_user_id_by_reset_token_hash(
+        session: AsyncSession, token_hash: str
+    ) -> UUID | None:
+        """Read unexpired, unused reset token's user_id without mutating it."""
+        now = datetime.now(UTC)
+        stmt = select(PasswordResetToken.user_id).where(
+            PasswordResetToken.token_hash == token_hash,
+            PasswordResetToken.used_at.is_(None),
+            PasswordResetToken.expires_at > now,
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
 
     @staticmethod
     async def consume_reset_token(session: AsyncSession, token_hash: str) -> UUID | None:

@@ -4,8 +4,9 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, computed_field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, computed_field, field_validator
 
+from app.core.security import reject_control_chars, validate_clean_text
 from app.organizations.permissions import OrgRole
 
 
@@ -13,9 +14,26 @@ class CreateOrgRequest(BaseModel):
     name: str = Field(min_length=2, max_length=200)
     slug: str | None = Field(default=None, min_length=2, max_length=120, pattern=r"^[a-z0-9-]+$")
 
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        return validate_clean_text(v, field_name="name", min_length=2, max_length=200)
+
+    @field_validator("slug")
+    @classmethod
+    def _validate_slug(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return validate_clean_text(v, field_name="slug", min_length=2, max_length=120)
+
 
 class UpdateOrgRequest(BaseModel):
     name: str = Field(min_length=2, max_length=200)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        return validate_clean_text(v, field_name="name", min_length=2, max_length=200)
 
 
 class InviteMemberRequest(BaseModel):
@@ -26,6 +44,11 @@ class InviteMemberRequest(BaseModel):
 
 class AcceptInviteRequest(BaseModel):
     token: str = Field(min_length=16, max_length=256)
+
+    @field_validator("token")
+    @classmethod
+    def _validate_token(cls, v: str) -> str:
+        return validate_clean_text(v, field_name="token", min_length=16, max_length=256)
 
 
 class UpdateMemberRoleRequest(BaseModel):
@@ -53,9 +76,42 @@ class DeactivateOrgRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
     reason: str | None = Field(default=None, max_length=500)
 
+    @field_validator("confirm_name")
+    @classmethod
+    def _validate_confirm_name(cls, v: str) -> str:
+        return validate_clean_text(v, field_name="confirm_name", min_length=1, max_length=200)
+
+    @field_validator("confirm_slug")
+    @classmethod
+    def _validate_confirm_slug(cls, v: str) -> str:
+        return validate_clean_text(v, field_name="confirm_slug", min_length=1, max_length=120)
+
+    @field_validator("current_password")
+    @classmethod
+    def _validate_current_password(cls, v: str) -> str:
+        return reject_control_chars(v, field_name="current_password")
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        reject_control_chars(v, field_name="reason")
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 500:
+            raise ValueError("reason must be at most 500 characters.")
+        return cleaned
+
 
 class RestoreOrgRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=256)
+
+    @field_validator("current_password")
+    @classmethod
+    def _validate_current_password(cls, v: str) -> str:
+        return reject_control_chars(v, field_name="current_password")
 
 
 class OrgLifecycleStatusResponse(BaseModel):

@@ -3,6 +3,7 @@
 import asyncio
 import html
 import smtplib
+import ssl
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -18,6 +19,8 @@ logger = structlog.get_logger("docucentral.email")
 
 
 DEV_OUTBOX_MAX_MESSAGES = 200
+_SMTP_SOCKET_TIMEOUT_SECONDS = 15
+_SMTP_ASYNC_WAIT_SECONDS = 20.0
 
 
 @dataclass(frozen=True)
@@ -264,19 +267,56 @@ class SMTPEmailProvider:
         if html_body:
             msg.add_alternative(html_body, subtype="html")
 
-        with smtplib.SMTP(self.settings.smtp_host, self.settings.smtp_port, timeout=15) as smtp:
+        if self.settings.smtp_use_tls:
+            tls_context = ssl.create_default_context()
+            if self.settings.smtp_port == 465:
+                with smtplib.SMTP_SSL(
+                    self.settings.smtp_host,
+                    self.settings.smtp_port,
+                    timeout=_SMTP_SOCKET_TIMEOUT_SECONDS,
+                    context=tls_context,
+                ) as smtp:
+                    if self.settings.smtp_username and self.settings.smtp_password:
+                        smtp.login(self.settings.smtp_username, self.settings.smtp_password)
+                    smtp.send_message(msg)
+                return
+
+        with smtplib.SMTP(
+            self.settings.smtp_host,
+            self.settings.smtp_port,
+            timeout=_SMTP_SOCKET_TIMEOUT_SECONDS,
+        ) as smtp:
             if self.settings.smtp_use_tls:
-                smtp.starttls()
+                smtp.starttls(context=ssl.create_default_context())
             if self.settings.smtp_username and self.settings.smtp_password:
                 smtp.login(self.settings.smtp_username, self.settings.smtp_password)
             smtp.send_message(msg)
+
+    async def _send_async(
+        self,
+        *,
+        to_email: str,
+        subject: str,
+        body: str,
+        html_body: str | None = None,
+    ) -> None:
+        # Bound how long the coroutine waits; socket timeout=15 lets the worker thread unwind.
+        await asyncio.wait_for(
+            asyncio.to_thread(
+                self._send_sync,
+                to_email=to_email,
+                subject=subject,
+                body=body,
+                html_body=html_body,
+            ),
+            timeout=_SMTP_ASYNC_WAIT_SECONDS,
+        )
 
     async def send_password_reset(
         self, to_email: str, reset_url: str, *, ttl_minutes: int = 20
     ) -> None:
         subject, body, html_body = _build_password_reset_content(reset_url, ttl_minutes=ttl_minutes)
-        await asyncio.to_thread(
-            self._send_sync,
+        await self._send_async(
             to_email=to_email,
             subject=subject,
             body=body,
@@ -286,8 +326,7 @@ class SMTPEmailProvider:
 
     async def send_password_changed(self, to_email: str) -> None:
         subject, body, html_body = _build_password_changed_content()
-        await asyncio.to_thread(
-            self._send_sync,
+        await self._send_async(
             to_email=to_email,
             subject=subject,
             body=body,
@@ -308,8 +347,7 @@ class SMTPEmailProvider:
             role=role,
             invite_url=invite_url,
         )
-        await asyncio.to_thread(
-            self._send_sync,
+        await self._send_async(
             to_email=to_email,
             subject=subject,
             body=body,

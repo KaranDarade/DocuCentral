@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from uuid import UUID
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -104,6 +105,15 @@ async def acquire_org_lifecycle_exclusive_lock(session: AsyncSession, org_id: UU
         ),
         {"org_id": str(org_id)},
     )
+
+
+def is_unique_violation(exc: IntegrityError) -> bool:
+    """Return True when a SQLAlchemy IntegrityError wraps PostgreSQL SQLSTATE 23505."""
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate == "23505":
+        return True
+    return "UniqueViolation" in type(orig).__name__
 
 
 class DatabaseManager:

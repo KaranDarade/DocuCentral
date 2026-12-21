@@ -3,6 +3,7 @@
 import ipaddress
 import time
 from collections import OrderedDict, deque
+from collections.abc import Sequence
 from functools import lru_cache
 from threading import Lock
 
@@ -33,9 +34,12 @@ def _parse_ip(raw: str | None) -> IPAddress | None:
     if not candidate:
         return None
     try:
-        return ipaddress.ip_address(candidate)
+        addr = ipaddress.ip_address(candidate)
     except ValueError:
         return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
 
 
 def _is_trusted_proxy(ip: IPAddress, trusted_networks: tuple[IPNetwork, ...]) -> bool:
@@ -116,6 +120,24 @@ class SlidingWindowRateLimiter:
         window_seconds: int | None = None,
     ) -> None:
         """Record a request for key or raise RateLimitError if window quota is exceeded."""
+        self.check_many(
+            (key,),
+            settings=settings,
+            max_requests=max_requests,
+            window_seconds=window_seconds,
+        )
+
+    def check_many(
+        self,
+        keys: Sequence[str],
+        *,
+        settings: Settings | None = None,
+        max_requests: int | None = None,
+        window_seconds: int | None = None,
+    ) -> None:
+        """Atomically verify and record independent rate-limit keys for a single request."""
+        if not keys:
+            return
         limit = (
             max_requests
             if max_requests is not None
@@ -131,25 +153,30 @@ class SlidingWindowRateLimiter:
         now = time.monotonic()
         cutoff = now - window
         with self._lock:
-            bucket = self._buckets.get(key)
-            if bucket is None:
-                # Evict expired head buckets or oldest LRU entry if full
-                while len(self._buckets) >= cap:
-                    oldest_key, oldest_bucket = next(iter(self._buckets.items()))
-                    while oldest_bucket and oldest_bucket[0] <= cutoff:
-                        oldest_bucket.popleft()
-                    if not oldest_bucket or len(self._buckets) >= cap:
-                        self._buckets.pop(oldest_key, None)
-                bucket = deque()
-                self._buckets[key] = bucket
-            else:
-                self._buckets.move_to_end(key)
+            for key in keys:
+                bucket = self._buckets.get(key)
+                if bucket is not None:
+                    self._buckets.move_to_end(key)
+                    while bucket and bucket[0] <= cutoff:
+                        bucket.popleft()
+                    if len(bucket) >= limit:
+                        raise RateLimitError("Too many requests. Please try again later.")
+                elif limit <= 0:
+                    raise RateLimitError("Too many requests. Please try again later.")
 
-            while bucket and bucket[0] <= cutoff:
-                bucket.popleft()
-            if len(bucket) >= limit:
-                raise RateLimitError("Too many requests. Please try again later.")
-            bucket.append(now)
+            for key in keys:
+                bucket = self._buckets.get(key)
+                if bucket is None:
+                    # Evict expired head buckets or oldest LRU entry if full
+                    while len(self._buckets) >= cap:
+                        oldest_key, oldest_bucket = next(iter(self._buckets.items()))
+                        while oldest_bucket and oldest_bucket[0] <= cutoff:
+                            oldest_bucket.popleft()
+                        if not oldest_bucket or len(self._buckets) >= cap:
+                            self._buckets.pop(oldest_key, None)
+                    bucket = deque()
+                    self._buckets[key] = bucket
+                bucket.append(now)
 
     def bucket_count(self) -> int:
         with self._lock:

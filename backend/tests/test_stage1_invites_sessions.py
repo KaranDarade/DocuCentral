@@ -463,3 +463,137 @@ def test_smtp_email_provider_renders_glass_document_html_branding(
     assert "DocuCentral" in html_content
     assert "<script>" not in html_content
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_content
+
+
+async def test_ipv4_mapped_ipv6_and_independent_rate_limits(client: AsyncClient) -> None:
+    from httpx import ASGITransport
+
+    from app.auth.router import auth_rate_limiter
+    from app.core.config import get_settings
+
+    caddy_settings = Settings(
+        secret_key="test-secret-key-at-least-thirty-two-chars-long",
+        database_url="postgresql+asyncpg://u:p@127.0.0.1:5432/db",
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs=["172.30.0.2/32"],
+    )
+    # Dual-stack IPv4-mapped IPv6 peer matches IPv4 proxy CIDR and normalizes client IP
+    req_mapped_proxy = _make_mock_request(
+        client_host="::ffff:172.30.0.2",
+        headers={"X-Real-IP": "::ffff:198.51.100.42"},
+    )
+    assert extract_client_ip(req_mapped_proxy, caddy_settings) == "198.51.100.42"  # type: ignore[arg-type]
+
+    req_mapped_untrusted = _make_mock_request(
+        client_host="::ffff:198.51.100.99",
+        headers={"X-Real-IP": "1.2.3.4"},
+    )
+    assert extract_client_ip(req_mapped_untrusted, caddy_settings) == "198.51.100.99"  # type: ignore[arg-type]
+
+    transport = client._transport
+    assert isinstance(transport, ASGITransport)
+    fastapi_app = transport.app
+    prev_override = fastapi_app.dependency_overrides.get(get_settings)  # type: ignore[attr-defined]
+    base = prev_override() if prev_override is not None else get_settings()
+    hardened = base.model_copy(
+        update={
+            "trust_proxy_headers": True,
+            "trusted_proxy_cidrs": ["127.0.0.0/8", "172.30.0.2/32"],
+            "auth_rate_limit_max_requests": 3,
+            "auth_rate_limit_window_seconds": 60,
+        }
+    )
+    fastapi_app.dependency_overrides[get_settings] = lambda: hardened  # type: ignore[attr-defined]
+    auth_rate_limiter.reset()
+    try:
+        # 1. Single-IP password spraying across distinct emails triggers 429 & caps bucket growth
+        for i in range(3):
+            res = await client.post(
+                "/api/v1/auth/login",
+                json={"email": f"spray-{i}@example.com", "password": "WrongPassword123!"},
+                headers={"X-Real-IP": "203.0.113.10"},
+            )
+            assert res.status_code == 401
+        buckets_before = auth_rate_limiter.bucket_count()
+        blocked_spray = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "spray-new@example.com", "password": "WrongPassword123!"},
+            headers={"X-Real-IP": "203.0.113.10"},
+        )
+        assert blocked_spray.status_code == 429
+        assert auth_rate_limiter.bucket_count() == buckets_before
+
+        # 2. Distributed IPs targeting one email triggers 429 on /login
+        for i in range(3):
+            res = await client.post(
+                "/api/v1/auth/login",
+                json={"email": "victim-login@example.com", "password": "WrongPassword123!"},
+                headers={"X-Real-IP": f"198.51.100.{10 + i}"},
+            )
+            assert res.status_code == 401
+        blocked_dist_login = await client.post(
+            "/api/v1/auth/login",
+            json={"email": "victim-login@example.com", "password": "WrongPassword123!"},
+            headers={"X-Real-IP": "198.51.100.99"},
+        )
+        assert blocked_dist_login.status_code == 429
+
+        # 3. Distributed IPs targeting one email triggers 429 on /password-reset/request
+        for i in range(3):
+            res = await client.post(
+                "/api/v1/auth/password-reset/request",
+                json={"email": "victim-reset@example.com"},
+                headers={"X-Real-IP": f"192.0.2.{10 + i}"},
+            )
+            assert res.status_code == 200
+        blocked_dist_reset = await client.post(
+            "/api/v1/auth/password-reset/request",
+            json={"email": "victim-reset@example.com"},
+            headers={"X-Real-IP": "192.0.2.99"},
+        )
+        assert blocked_dist_reset.status_code == 429
+
+        # 4. /invites/preview throttling triggers 429
+        for _ in range(3):
+            preview = await client.get(
+                "/api/v1/organizations/invites/preview?token=" + ("a" * 32),
+                headers={"X-Real-IP": "203.0.113.55"},
+            )
+            assert preview.status_code == 404
+        blocked_preview = await client.get(
+            "/api/v1/organizations/invites/preview?token=" + ("a" * 32),
+            headers={"X-Real-IP": "203.0.113.55"},
+        )
+        assert blocked_preview.status_code == 429
+
+        # 5. /change-password throttling triggers 429
+        auth_rate_limiter.reset()
+        reg = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "cpw-throttle@example.com",
+                "full_name": "Throttle User",
+                "password": "OldPassword123!",
+            },
+            headers={"X-Real-IP": "203.0.113.70"},
+        )
+        assert reg.status_code == 201
+        for _ in range(3):
+            bad_cpw = await client.post(
+                "/api/v1/auth/change-password",
+                json={"current_password": "WrongPassword123!", "new_password": "NewPassword456!"},
+                headers={"X-Real-IP": "203.0.113.70"},
+            )
+            assert bad_cpw.status_code == 401
+        blocked_cpw = await client.post(
+            "/api/v1/auth/change-password",
+            json={"current_password": "WrongPassword123!", "new_password": "NewPassword456!"},
+            headers={"X-Real-IP": "203.0.113.70"},
+        )
+        assert blocked_cpw.status_code == 429
+    finally:
+        if prev_override is not None:
+            fastapi_app.dependency_overrides[get_settings] = prev_override  # type: ignore[attr-defined]
+        else:
+            fastapi_app.dependency_overrides.pop(get_settings, None)  # type: ignore[attr-defined]
+        auth_rate_limiter.reset()

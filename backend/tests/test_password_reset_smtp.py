@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ssl
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
@@ -223,3 +224,292 @@ async def test_password_reset_request_anti_enumeration_and_expired_token(
         json={"token": expired_token, "new_password": "NewPassword123!"},
     )
     assert res.status_code == 401
+
+
+async def test_smtp_starttls_context_implicit_ssl_and_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+
+    import app.auth.email as email_mod
+
+    observed_starttls_contexts: list[ssl.SSLContext | None] = []
+    sent_messages: list[object] = []
+
+    smtp_instance = MagicMock()
+    smtp_instance.__enter__ = MagicMock(return_value=smtp_instance)
+    smtp_instance.__exit__ = MagicMock(return_value=False)
+    smtp_instance.starttls = MagicMock(
+        side_effect=lambda *, context=None: observed_starttls_contexts.append(context)
+    )
+    smtp_instance.send_message = MagicMock(side_effect=lambda msg: sent_messages.append(msg))
+    monkeypatch.setattr("smtplib.SMTP", MagicMock(return_value=smtp_instance))
+
+    cfg_starttls = Settings(
+        secret_key="test-secret-key-at-least-thirty-two-chars-long",
+        database_url="postgresql+asyncpg://u:p@localhost:5432/db",
+        email_provider="smtp",
+        smtp_host="smtp.example.com",
+        smtp_port=587,
+        smtp_use_tls=True,
+    )
+    await SMTPEmailProvider(cfg_starttls).send_password_changed("user@example.com")
+    assert len(observed_starttls_contexts) == 1
+    ctx = observed_starttls_contexts[0]
+    assert isinstance(ctx, ssl.SSLContext)
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+
+    # Port 465 uses smtplib.SMTP_SSL (implicit TLS) with verified SSLContext and no starttls()
+    ssl_kwargs: list[dict[str, object]] = []
+    ssl_instance = MagicMock()
+    ssl_instance.__enter__ = MagicMock(return_value=ssl_instance)
+    ssl_instance.__exit__ = MagicMock(return_value=False)
+    ssl_instance.send_message = MagicMock(side_effect=lambda msg: sent_messages.append(msg))
+
+    def _fake_smtp_ssl(host: str, port: int, *, timeout: int, context: ssl.SSLContext) -> MagicMock:
+        ssl_kwargs.append({"host": host, "port": port, "timeout": timeout, "context": context})
+        return ssl_instance
+
+    monkeypatch.setattr("smtplib.SMTP_SSL", _fake_smtp_ssl)
+    cfg_implicit = cfg_starttls.model_copy(update={"smtp_port": 465})
+    await SMTPEmailProvider(cfg_implicit).send_password_changed("user@example.com")
+    assert len(ssl_kwargs) == 1
+    assert ssl_kwargs[0]["port"] == 465
+    assert ssl_kwargs[0]["timeout"] == 15
+    ssl_ctx = ssl_kwargs[0]["context"]
+    assert isinstance(ssl_ctx, ssl.SSLContext)
+    assert ssl_ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ssl_ctx.check_hostname is True
+    ssl_instance.starttls.assert_not_called()
+    assert len(sent_messages) == 2
+
+    # Stalled SMTP thread triggers bounded asyncio.wait_for timeout cleanly
+    monkeypatch.setattr(email_mod, "_SMTP_ASYNC_WAIT_SECONDS", 0.05)
+
+    def _slow_sync(*_args: object, **_kwargs: object) -> None:
+        time.sleep(0.25)
+
+    slow_provider = SMTPEmailProvider(cfg_starttls)
+    monkeypatch.setattr(slow_provider, "_send_sync", _slow_sync)
+    with pytest.raises(asyncio.TimeoutError):
+        await slow_provider.send_password_changed("user@example.com")
+
+
+async def test_disabled_user_cannot_complete_password_reset_confirm(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from sqlalchemy import select
+
+    reg = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "disabled-confirm@example.com",
+            "full_name": "Disabled Confirm",
+            "password": "OriginalPassword123!",
+        },
+    )
+    assert reg.status_code == 201
+
+    provider = ConsoleEmailProvider()
+    async with admin_session_factory() as db:
+        svc = AuthService(get_test_settings(), email_provider=provider)
+        await svc.request_password_reset(db, "disabled-confirm@example.com")
+        original_hash = (
+            await db.execute(
+                select(User.password_hash).where(User.email == "disabled-confirm@example.com")
+            )
+        ).scalar_one()
+        await db.execute(
+            update(User).where(User.email == "disabled-confirm@example.com").values(is_active=False)
+        )
+        await db.commit()
+
+    raw_token = provider.outbox[0].reset_url.split("token=")[-1]
+    confirm_res = await client.post(
+        "/api/v1/auth/password-reset/confirm",
+        json={"token": raw_token, "new_password": "HijackedPassword123!"},
+    )
+    assert confirm_res.status_code == 401
+
+    async with admin_session_factory() as db:
+        current_hash = (
+            await db.execute(
+                select(User.password_hash).where(User.email == "disabled-confirm@example.com")
+            )
+        ).scalar_one()
+        assert current_hash == original_hash
+
+
+async def test_concurrent_password_reset_request_and_confirm_no_deadlock(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from sqlalchemy import func, select, text
+
+    from app.auth.repository import AuthRepository
+    from app.core.exceptions import AuthenticationError
+
+    transport = client._transport  # type: ignore[attr-defined]
+    session_factory = transport.app.state.db.session_factory  # type: ignore[attr-defined]
+
+    async def _wait_for_tuple_or_tx_waiter() -> None:
+        for _ in range(200):
+            async with admin_session_factory() as check_db:
+                waiters = int(
+                    (
+                        await check_db.execute(
+                            text(
+                                "SELECT COUNT(*) FROM pg_locks "
+                                "WHERE NOT granted AND locktype IN ('transactionid', 'tuple')"
+                            )
+                        )
+                    ).scalar_one()
+                )
+            if waiters >= 1:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("Timed out waiting for PostgreSQL row lock contention")
+
+    reg = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "reset-lock-race@example.com",
+            "full_name": "Reset Lock Race",
+            "password": "InitialPassword123!",
+        },
+    )
+    assert reg.status_code == 201
+
+    provider = ConsoleEmailProvider()
+    svc = AuthService(get_test_settings(), email_provider=provider)
+    async with session_factory() as db:
+        await svc.request_password_reset(db, "reset-lock-race@example.com")
+    token_1 = provider.outbox[-1].reset_url.split("token=")[-1]
+
+    # Outcome 1: request_password_reset acquires User FOR UPDATE first; confirm_password_reset
+    # blocks on PostgreSQL User row lock, then sees token_1 invalidated and raises 401.
+    req_holding_user = asyncio.Event()
+    orig_invalidate = AuthRepository.invalidate_unused_reset_tokens
+    orig_get_uid = AuthRepository.get_user_id_by_reset_token_hash
+
+    async def _spy_get_uid(session: AsyncSession, token_hash: str) -> object:
+        res = await orig_get_uid(session, token_hash)
+        await req_holding_user.wait()
+        return res
+
+    async def _spy_invalidate(session: AsyncSession, uid: object) -> None:
+        req_holding_user.set()
+        await _wait_for_tuple_or_tx_waiter()
+        await orig_invalidate(session, uid)  # type: ignore[arg-type]
+
+    async def _run_req1() -> None:
+        async with session_factory() as req_db:
+            await svc.request_password_reset(req_db, "reset-lock-race@example.com")
+
+    async def _run_conf1() -> str:
+        async with session_factory() as conf_db:
+            try:
+                await svc.confirm_password_reset(
+                    conf_db, raw_token=token_1, new_password="ShouldFailPassword123!"
+                )
+                return "ok"
+            except AuthenticationError:
+                await conf_db.rollback()
+                return "rejected"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(AuthRepository, "get_user_id_by_reset_token_hash", _spy_get_uid)
+        mp.setattr(AuthRepository, "invalidate_unused_reset_tokens", _spy_invalidate)
+        _, conf1_outcome = await asyncio.gather(_run_req1(), _run_conf1())
+    assert conf1_outcome == "rejected"
+    token_2 = provider.outbox[-1].reset_url.split("token=")[-1]
+    assert token_2 != token_1
+
+    # Outcome 2: confirm_password_reset (with token_2) acquires User FOR UPDATE first;
+    # request_password_reset blocks on User row lock, then issues a fresh valid token_3.
+    conf_locked_user = asyncio.Event()
+    orig_consume = AuthRepository.consume_reset_token
+
+    async def _spy_consume(session: AsyncSession, token_hash: str) -> object:
+        res = await orig_consume(session, token_hash)
+        conf_locked_user.set()
+        await _wait_for_tuple_or_tx_waiter()
+        return res
+
+    async def _run_conf2() -> None:
+        async with session_factory() as conf_db:
+            await svc.confirm_password_reset(
+                conf_db, raw_token=token_2, new_password="ConfirmedPassword456!"
+            )
+
+    async def _run_req2() -> None:
+        await conf_locked_user.wait()
+        async with session_factory() as req_db:
+            await svc.request_password_reset(req_db, "reset-lock-race@example.com")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(AuthRepository, "consume_reset_token", _spy_consume)
+        await asyncio.gather(_run_conf2(), _run_req2())
+    token_3 = provider.outbox[-1].reset_url.split("token=")[-1]
+    assert token_3 != token_2
+
+    # token_2 cannot be replayed; token_3 issued afterward is valid and single-use
+    async with session_factory() as db:
+        with pytest.raises(AuthenticationError):
+            await svc.confirm_password_reset(
+                db, raw_token=token_2, new_password="ReplayShouldFail123!"
+            )
+    async with session_factory() as db:
+        await svc.confirm_password_reset(db, raw_token=token_3, new_password="FinalPassword789!")
+    async with session_factory() as db:
+        with pytest.raises(AuthenticationError):
+            await svc.confirm_password_reset(
+                db, raw_token=token_3, new_password="Replay3ShouldFail123!"
+            )
+
+    # Outcome 3: Repeated Barrier(2) concurrent races complete with zero deadlocks
+    for round_idx in range(3):
+        async with session_factory() as db:
+            await svc.request_password_reset(db, "reset-lock-race@example.com")
+        tok_r = provider.outbox[-1].reset_url.split("token=")[-1]
+        barrier = asyncio.Barrier(2)
+
+        async def _barrier_req(b: asyncio.Barrier = barrier) -> None:
+            await b.wait()
+            async with session_factory() as req_db:
+                await svc.request_password_reset(req_db, "reset-lock-race@example.com")
+
+        async def _barrier_conf(
+            tok: str = tok_r, idx: int = round_idx, b: asyncio.Barrier = barrier
+        ) -> str:
+            await b.wait()
+            async with session_factory() as conf_db:
+                try:
+                    await svc.confirm_password_reset(
+                        conf_db, raw_token=tok, new_password=f"BarrierPass{idx}123!"
+                    )
+                    return "confirmed"
+                except AuthenticationError:
+                    await conf_db.rollback()
+                    return "invalidated"
+
+        _, b_conf = await asyncio.gather(_barrier_req(), _barrier_conf())
+        assert b_conf in {"confirmed", "invalidated"}
+
+    async with admin_session_factory() as db:
+        unused_count = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(PasswordResetToken)
+                    .where(PasswordResetToken.used_at.is_(None))
+                )
+            ).scalar_one()
+        )
+        assert unused_count <= 1

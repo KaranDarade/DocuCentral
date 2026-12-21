@@ -7,15 +7,21 @@ import time
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
+import structlog
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.audit.service import AuditService
-from app.auth.email import get_email_provider
+from app.auth.email import get_email_provider, mask_email
 from app.auth.models import Session, User
 from app.auth.repository import AuthRepository
 from app.core.config import Settings
-from app.core.database import acquire_org_lifecycle_exclusive_lock, set_tenant_context
+from app.core.database import (
+    acquire_org_lifecycle_exclusive_lock,
+    is_unique_violation,
+    set_tenant_context,
+)
 from app.core.exceptions import (
     AuthenticationError,
     ConflictError,
@@ -26,6 +32,7 @@ from app.core.exceptions import (
 from app.core.security import generate_token, hash_token, verify_password
 from app.organizations.lifecycle import (
     OrganizationDeactivatedError,
+    StaleOrgGenerationError,
     verify_org_active_for_commit,
 )
 from app.organizations.models import (
@@ -42,6 +49,20 @@ from app.processing.models import JobStatus, ProcessingJob
 def _slugify(name: str) -> str:
     base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "org"
     return f"{base[:90]}-{secrets.token_hex(3)}"
+
+
+logger = structlog.get_logger("docucentral.organizations")
+
+
+async def _verify_org_active_and_lock_members(db: AsyncSession, *, organization_id: UUID) -> None:
+    """Enforce parent-first lock order: org lifecycle shared lock -> org_members:<org_id>."""
+    try:
+        await verify_org_active_for_commit(db, organization_id=organization_id)
+    except (OrganizationDeactivatedError, StaleOrgGenerationError) as exc:
+        raise ConflictError(
+            "Organization is deactivating or deactivated.", code="org_not_active"
+        ) from exc
+    await OrganizationRepository.acquire_members_lock(db, organization_id=organization_id)
 
 
 class OrganizationService:
@@ -61,7 +82,15 @@ class OrganizationService:
         if existing is not None:
             raise ConflictError("Organization slug already exists.", code="slug_exists")
 
-        org = await OrganizationRepository.create_org(db, name=name, slug=final_slug)
+        try:
+            async with db.begin_nested():
+                org = await OrganizationRepository.create_org(db, name=name, slug=final_slug)
+        except IntegrityError as exc:
+            if is_unique_violation(exc):
+                raise ConflictError(
+                    "Organization slug already exists.", code="slug_exists"
+                ) from exc
+            raise
         await OrganizationRepository.add_member(
             db,
             organization_id=org.id,
@@ -129,18 +158,26 @@ class OrganizationService:
         if target_user is None:
             raise NotFoundError("No registered user found with that email.")
 
+        await _verify_org_active_and_lock_members(db, organization_id=organization_id)
+
         existing = await OrganizationRepository.get_member_by_user(
             db, organization_id=organization_id, user_id=target_user.id
         )
         if existing is not None:
             raise ConflictError("User is already a member of this organization.")
 
-        member = await OrganizationRepository.add_member(
-            db,
-            organization_id=organization_id,
-            user_id=target_user.id,
-            role=role.value,
-        )
+        try:
+            async with db.begin_nested():
+                member = await OrganizationRepository.add_member(
+                    db,
+                    organization_id=organization_id,
+                    user_id=target_user.id,
+                    role=role.value,
+                )
+        except IntegrityError as exc:
+            if is_unique_violation(exc):
+                raise ConflictError("User is already a member of this organization.") from exc
+            raise
         await AuditService.record(
             db,
             organization_id=organization_id,
@@ -161,8 +198,9 @@ class OrganizationService:
         member_id: UUID,
         new_role: OrgRole,
     ) -> OrganizationMember:
+        await _verify_org_active_and_lock_members(db, organization_id=organization_id)
         member = await OrganizationRepository.get_member_by_id(
-            db, organization_id=organization_id, member_id=member_id
+            db, organization_id=organization_id, member_id=member_id, for_update=True
         )
         if member is None:
             raise NotFoundError("Organization member not found.")
@@ -193,8 +231,9 @@ class OrganizationService:
         actor: User,
         member_id: UUID,
     ) -> None:
+        await _verify_org_active_and_lock_members(db, organization_id=organization_id)
         member = await OrganizationRepository.get_member_by_id(
-            db, organization_id=organization_id, member_id=member_id
+            db, organization_id=organization_id, member_id=member_id, for_update=True
         )
         if member is None:
             raise NotFoundError("Organization member not found.")
@@ -205,9 +244,11 @@ class OrganizationService:
                 raise ConflictError("Cannot remove the last organization administrator.")
 
         target_user_id = str(member.user_id)
-        await OrganizationRepository.remove_member_and_clear_sessions(
+        deleted = await OrganizationRepository.remove_member_and_clear_sessions(
             db, organization_id=organization_id, member=member
         )
+        if deleted != 1:
+            raise ConflictError("Organization member was concurrently removed.")
         await AuditService.record(
             db,
             organization_id=organization_id,
@@ -245,6 +286,16 @@ class OrganizationService:
         replace_existing: bool = False,
     ) -> OrganizationInvite:
         normalized_email = email.strip().lower()
+        try:
+            await verify_org_active_for_commit(db, organization_id=org.id)
+        except (OrganizationDeactivatedError, StaleOrgGenerationError) as exc:
+            raise ConflictError(
+                "Organization is deactivating or deactivated.", code="org_not_active"
+            ) from exc
+
+        await OrganizationRepository.acquire_invite_lock(
+            db, organization_id=org.id, email=normalized_email
+        )
         existing_user = await AuthRepository.get_user_by_email(db, normalized_email)
         if existing_user is not None:
             existing_member = await OrganizationRepository.get_member_by_user(
@@ -253,9 +304,6 @@ class OrganizationService:
             if existing_member is not None:
                 raise ConflictError("User is already a member of this organization.")
 
-        await OrganizationRepository.acquire_invite_lock(
-            db, organization_id=org.id, email=normalized_email
-        )
         active_invite = await OrganizationRepository.get_active_invite_for_email(
             db, organization_id=org.id, email=normalized_email
         )
@@ -292,13 +340,6 @@ class OrganizationService:
             invited_by_user_id=actor.id,
             expires_at=expires_at,
         )
-        invite_url = f"{settings.frontend_url}/accept-invite?token={raw_token}"
-        await get_email_provider(settings).send_organization_invite(
-            normalized_email,
-            organization_name=org.name,
-            role=role.value,
-            invite_url=invite_url,
-        )
         await AuditService.record(
             db,
             organization_id=org.id,
@@ -308,6 +349,24 @@ class OrganizationService:
             resource_id=str(invite.id),
             metadata={"email": normalized_email, "role": role.value},
         )
+        # Persist invitation & audit log before releasing DB locks / invoking external SMTP.
+        await db.commit()
+
+        invite_url = f"{settings.frontend_url}/accept-invite?token={raw_token}"
+        try:
+            await get_email_provider(settings).send_organization_invite(
+                normalized_email,
+                organization_name=org.name,
+                role=role.value,
+                invite_url=invite_url,
+            )
+        except Exception as exc:
+            logger.error(
+                "organization_invite_email_failed",
+                organization_id=str(org.id),
+                recipient=mask_email(normalized_email),
+                error_type=type(exc).__name__,
+            )
         return invite
 
     @staticmethod
@@ -370,6 +429,8 @@ class OrganizationService:
         except OrganizationDeactivatedError as exc:
             raise NotFoundError("Invitation is no longer valid.") from exc
 
+        await OrganizationRepository.acquire_members_lock(db, organization_id=org_id)
+
         stmt = (
             select(OrganizationInvite)
             .where(OrganizationInvite.id == invite_id, OrganizationInvite.organization_id == org_id)
@@ -392,12 +453,24 @@ class OrganizationService:
         if existing is not None:
             member = existing
         else:
-            member = await OrganizationRepository.add_member(
-                db,
-                organization_id=org_id,
-                user_id=user.id,
-                role=invite.role,
-            )
+            try:
+                async with db.begin_nested():
+                    member = await OrganizationRepository.add_member(
+                        db,
+                        organization_id=org_id,
+                        user_id=user.id,
+                        role=invite.role,
+                    )
+            except IntegrityError as exc:
+                if is_unique_violation(exc):
+                    existing_retry = await OrganizationRepository.get_member_by_user(
+                        db, organization_id=org_id, user_id=user.id
+                    )
+                    if existing_retry is None:
+                        raise
+                    member = existing_retry
+                else:
+                    raise
 
         session.active_organization_id = org_id
         await AuditService.record(
@@ -516,6 +589,7 @@ class OrganizationService:
                 and not org.deactivation_reason
             ):
                 org.deactivation_reason = clean_reason
+            deactivating_generation = int(org.lifecycle_generation)
             await db.commit()
 
         # Phase 2 — Bounded async drain outside any DB transaction
@@ -552,9 +626,21 @@ class OrganizationService:
                 raise NotFoundError("Organization not found.")
 
             await set_tenant_context(db, org.id)
-            if org.lifecycle_status == "deactivated":
+            if (
+                org.lifecycle_status == "deactivated"
+                and int(org.lifecycle_generation) == deactivating_generation
+            ):
                 await db.commit()
                 return org
+            if (
+                org.lifecycle_status != "deactivating"
+                or int(org.lifecycle_generation) != deactivating_generation
+            ):
+                await db.commit()
+                raise ConflictError(
+                    "Organization lifecycle state changed concurrently; deactivation aborted.",
+                    code="org_lifecycle_conflict",
+                )
 
             running_jobs, active_leases = await OrganizationService.count_active_barrier_work(
                 db, organization_id=org_id

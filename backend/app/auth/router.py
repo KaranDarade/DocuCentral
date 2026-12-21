@@ -87,7 +87,10 @@ async def login(
     settings: Settings = Depends(get_settings),
 ) -> AuthResponse:
     client_ip = extract_client_ip(request, settings)
-    auth_rate_limiter.check(f"login:{client_ip}:{payload.email.lower()}", settings=settings)
+    email_key = payload.email.strip().lower()
+    auth_rate_limiter.check_many(
+        (f"login_ip:{client_ip}", f"login_email:{email_key}"), settings=settings
+    )
 
     svc = AuthService(settings)
     user, sess, raw_token = await svc.login(
@@ -166,6 +169,11 @@ async def change_password(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> MessageResponse:
+    client_ip = extract_client_ip(request, settings)
+    auth_rate_limiter.check_many(
+        (f"change_pw_ip:{client_ip}", f"change_pw_user:{auth.user.id}"), settings=settings
+    )
+
     svc = AuthService(settings)
     _, raw_token = await svc.change_password(
         db,
@@ -173,7 +181,7 @@ async def change_password(
         current_session=auth.session,
         current_password=payload.current_password,
         new_password=payload.new_password,
-        ip_address=extract_client_ip(request, settings),
+        ip_address=client_ip,
         user_agent=request.headers.get("User-Agent"),
     )
     await db.commit()
@@ -255,7 +263,10 @@ async def request_password_reset(
     settings: Settings = Depends(get_settings),
 ) -> MessageResponse:
     client_ip = extract_client_ip(request, settings)
-    auth_rate_limiter.check(f"reset_req:{client_ip}:{payload.email.lower()}", settings=settings)
+    email_key = payload.email.strip().lower()
+    auth_rate_limiter.check_many(
+        (f"reset_req_ip:{client_ip}", f"reset_req_email:{email_key}"), settings=settings
+    )
 
     svc = AuthService(settings)
     await svc.request_password_reset(db, payload.email)
