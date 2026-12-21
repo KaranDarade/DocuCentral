@@ -114,21 +114,20 @@ async def create_organization(
         slug=payload.slug,
     )
     await db.commit()
-    return OrganizationResponse(
-        id=org.id,
-        name=org.name,
-        slug=org.slug,
-        created_at=org.created_at,
-        role=role,
-    )
+    return _org_to_response(org, role)
 
 
 @router.get("/invites/preview", response_model=InvitePreviewResponse)
 async def preview_organization_invite(
+    request: Request,
     token: str = Query(min_length=16, max_length=256),
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> InvitePreviewResponse:
-    row = await OrganizationService.preview_invite(db, raw_token=token)
+    client_ip = extract_client_ip(request, settings)
+    auth_rate_limiter.check(f"invite_preview:{client_ip}", settings=settings)
+
+    row = await OrganizationService.preview_invite(db, raw_token=token.strip())
     org_id = row["organization_id"]
     expires_at = row["expires_at"]
     assert isinstance(org_id, UUID) and isinstance(expires_at, datetime)
@@ -168,13 +167,7 @@ async def accept_organization_invite(
 async def get_current_organization(
     ctx: OrgContext = Depends(require_permission(Permission.ORG_READ)),
 ) -> OrganizationResponse:
-    return OrganizationResponse(
-        id=ctx.organization.id,
-        name=ctx.organization.name,
-        slug=ctx.organization.slug,
-        created_at=ctx.organization.created_at,
-        role=ctx.membership.role,
-    )
+    return _org_to_response(ctx.organization, ctx.membership.role)
 
 
 @router.patch("/current", response_model=OrganizationResponse)
@@ -190,13 +183,7 @@ async def update_current_organization(
         name=payload.name,
     )
     await db.commit()
-    return OrganizationResponse(
-        id=org.id,
-        name=org.name,
-        slug=org.slug,
-        created_at=org.created_at,
-        role=ctx.membership.role,
-    )
+    return _org_to_response(org, ctx.membership.role)
 
 
 @router.get("/current/members", response_model=list[MemberResponse])

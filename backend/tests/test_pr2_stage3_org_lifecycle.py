@@ -1070,3 +1070,655 @@ async def test_worker_and_execution_lease_ttl_configuration_validation(
 
     assert observed_ttls == [360, 420]
     _ = admin_session_factory
+
+
+async def test_last_admin_concurrent_demotion_and_removal_blocked(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    transport = client._transport  # type: ignore[attr-defined]
+    csrf = {"X-Requested-With": "XMLHttpRequest"}
+    async with (
+        AsyncClient(transport=transport, base_url="http://test", headers=csrf) as admin1,
+        AsyncClient(transport=transport, base_url="http://test", headers=csrf) as admin2,
+    ):
+        u1_id = await _register(admin1, email="adm1@example.com", full_name="Admin One")
+        u2_id = await _register(admin2, email="adm2@example.com", full_name="Admin Two")
+        org = (await admin1.post("/api/v1/organizations", json={"name": "Two Admin Org"})).json()
+        org_id = org["id"]
+
+        add2 = await admin1.post(
+            "/api/v1/organizations/current/members",
+            headers={"X-Organization-Id": org_id},
+            json={"email": "adm2@example.com", "role": "admin"},
+        )
+        assert add2.status_code == 201
+        m2_id = add2.json()["id"]
+
+        members = (
+            await admin1.get(
+                "/api/v1/organizations/current/members",
+                headers={"X-Organization-Id": org_id},
+            )
+        ).json()
+        m1_id = next(m["id"] for m in members if m["user_id"] == u1_id)
+
+        # Two admins concurrently try to demote each other -> strictly one succeeds (200) and
+        # the other is rejected (409 advisory-lock collision or 403 after commit)
+        d1, d2 = await asyncio.gather(
+            admin1.patch(
+                f"/api/v1/organizations/current/members/{m2_id}",
+                headers={"X-Organization-Id": org_id},
+                json={"role": "reviewer"},
+            ),
+            admin2.patch(
+                f"/api/v1/organizations/current/members/{m1_id}",
+                headers={"X-Organization-Id": org_id},
+                json={"role": "reviewer"},
+            ),
+        )
+        assert sorted([d1.status_code, d2.status_code]) in ([200, 409], [200, 403])
+
+        # Deterministic DB-level service race proving org_members:<org_id> lock enforces 409
+        session_factory = client._transport.app.state.db.session_factory  # type: ignore[attr-defined]
+        async with admin_session_factory() as db:
+            from app.auth.models import User
+
+            admins = (
+                (
+                    await db.execute(
+                        select(OrganizationMember).where(
+                            OrganizationMember.organization_id == uuid.UUID(org_id),
+                            OrganizationMember.role == OrgRole.ADMIN.value,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(admins) == 1
+            remaining_admin = admin1 if admins[0].user_id == uuid.UUID(u1_id) else admin2
+            other_admin = admin2 if remaining_admin is admin1 else admin1
+            other_member_id = m2_id if remaining_admin is admin1 else m1_id
+            remaining_member_id = m1_id if remaining_admin is admin1 else m2_id
+            actor1 = (
+                await db.execute(select(User).where(User.id == uuid.UUID(u1_id)))
+            ).scalar_one()
+            actor2 = (
+                await db.execute(select(User).where(User.id == uuid.UUID(u2_id)))
+            ).scalar_one()
+
+        # Restore 2nd admin and verify synchronized concurrent demotion raises ConflictError
+        re_promote = await remaining_admin.patch(
+            f"/api/v1/organizations/current/members/{other_member_id}",
+            headers={"X-Organization-Id": org_id},
+            json={"role": "admin"},
+        )
+        assert re_promote.status_code == 200
+
+        barrier = asyncio.Barrier(2)
+
+        async def _demote_tx(actor: User, target_mid: str) -> str:
+            await barrier.wait()
+            async with session_factory() as tx_db:
+                await set_tenant_context(tx_db, uuid.UUID(org_id))
+                try:
+                    await OrganizationService.update_member_role(
+                        tx_db,
+                        organization_id=uuid.UUID(org_id),
+                        actor=actor,
+                        member_id=uuid.UUID(target_mid),
+                        new_role=OrgRole.REVIEWER,
+                    )
+                    await tx_db.commit()
+                    return "ok"
+                except ConflictError:
+                    await tx_db.rollback()
+                    return "conflict"
+
+        demote_outcomes = await asyncio.gather(
+            _demote_tx(actor1, m2_id),
+            _demote_tx(actor2, m1_id),
+        )
+        assert sorted(demote_outcomes) == ["conflict", "ok"]
+
+        # Re-promote survivor's counterpart and test concurrent removal ConflictError
+        survivor_client = admin1
+        check_dem = await admin1.get(
+            f"/api/v1/organizations/current/members/{m1_id}",
+            headers={"X-Organization-Id": org_id},
+        )
+        if check_dem.status_code != 200:
+            survivor_client = admin2
+        re_promote2 = await survivor_client.patch(
+            "/api/v1/organizations/current/members/"
+            f"{m2_id if survivor_client is admin1 else m1_id}",
+            headers={"X-Organization-Id": org_id},
+            json={"role": "admin"},
+        )
+        assert re_promote2.status_code == 200
+
+        rem_barrier = asyncio.Barrier(2)
+
+        async def _remove_tx(actor: User, target_mid: str) -> str:
+            await rem_barrier.wait()
+            async with session_factory() as tx_db:
+                await set_tenant_context(tx_db, uuid.UUID(org_id))
+                try:
+                    await OrganizationService.remove_member(
+                        tx_db,
+                        organization_id=uuid.UUID(org_id),
+                        actor=actor,
+                        member_id=uuid.UUID(target_mid),
+                    )
+                    await tx_db.commit()
+                    return "ok"
+                except ConflictError:
+                    await tx_db.rollback()
+                    return "conflict"
+
+        remove_outcomes = await asyncio.gather(
+            _remove_tx(actor1, m2_id),
+            _remove_tx(actor2, m1_id),
+        )
+        assert sorted(remove_outcomes) == ["conflict", "ok"]
+
+        async with admin_session_factory() as db:
+            admins_after = (
+                (
+                    await db.execute(
+                        select(OrganizationMember).where(
+                            OrganizationMember.organization_id == uuid.UUID(org_id),
+                            OrganizationMember.role == OrgRole.ADMIN.value,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(admins_after) == 1
+        _ = (u2_id, other_admin, remaining_member_id)
+
+
+async def test_deactivation_txb_versus_concurrent_restore_conflict(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.organizations.service as org_svc_mod
+    from app.auth.models import User
+
+    await _register(client, email="txb-restore@example.com", full_name="TXB Admin")
+    org = (await client.post("/api/v1/organizations", json={"name": "Race Lifecycle Org"})).json()
+    org_uuid = uuid.UUID(org["id"])
+    session_factory = client._transport.app.state.db.session_factory  # type: ignore[attr-defined]
+
+    async with admin_session_factory() as db:
+        actor = (
+            await db.execute(select(User).where(User.email == "txb-restore@example.com"))
+        ).scalar_one()
+
+    orig_count = OrganizationService.count_active_barrier_work
+    restored_mid_flight = False
+
+    async def _restore_before_txb(
+        db: AsyncSession, *, organization_id: uuid.UUID
+    ) -> tuple[int, int]:
+        nonlocal restored_mid_flight
+        res = await orig_count(db, organization_id=organization_id)
+        if not restored_mid_flight:
+            restored_mid_flight = True
+            # Commit concurrent restore while deactivate TX-A -> Drain -> TX-B window is open
+            async with session_factory() as restore_db:
+                await OrganizationService.restore_organization(
+                    restore_db,
+                    org_id=org_uuid,
+                    actor=actor,
+                    session_id=uuid.uuid4(),
+                    current_password="Password123!",
+                )
+                await restore_db.commit()
+        return res
+
+    monkeypatch.setattr(
+        org_svc_mod.OrganizationService, "count_active_barrier_work", _restore_before_txb
+    )
+    with pytest.raises(ConflictError) as exc_info:
+        await OrganizationService.deactivate_organization(
+            session_factory,
+            org_id=org_uuid,
+            actor=actor,
+            confirm_name=org["name"],
+            confirm_slug=org["slug"],
+            current_password="Password123!",
+            reason="Race check",
+            drain_timeout_seconds=1.0,
+        )
+    assert exc_info.value.code == "org_lifecycle_conflict"
+
+    # Org stayed active at generation 3 and _org_to_response endpoints reflect exact generation
+    current_res = await client.get(
+        "/api/v1/organizations/current", headers={"X-Organization-Id": org["id"]}
+    )
+    assert current_res.status_code == 200
+    assert current_res.json()["lifecycle_status"] == "active"
+    assert current_res.json()["lifecycle_generation"] == 3
+
+
+async def test_invite_commit_before_smtp_org_conflicts_and_input_validation(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    await _register(client, email="inv-race@example.com", full_name="Invite Admin")
+
+    # 1. Input validation rejects control chars and whitespace-only org names/slugs
+    for bad_name in ("   ", "Bad\r\nOrg", "Null\x00Org"):
+        bad_org = await client.post("/api/v1/organizations", json={"name": bad_name})
+        assert bad_org.status_code == 422
+    assert (
+        await client.post("/api/v1/organizations", json={"name": "Good Org", "slug": "bad-slug\n"})
+    ).status_code == 422
+
+    # 2. Concurrent explicit slug creation -> (201, 409) without HTTP 500
+    c1, c2 = await asyncio.gather(
+        client.post("/api/v1/organizations", json={"name": "Slug A", "slug": "shared-slug"}),
+        client.post("/api/v1/organizations", json={"name": "Slug B", "slug": "shared-slug"}),
+    )
+    assert sorted([c1.status_code, c2.status_code]) == [201, 409]
+    winner_org = c1.json() if c1.status_code == 201 else c2.json()
+    org_id = winner_org["id"]
+
+    # 3. Concurrent add_member_by_email for same user -> (201, 409) without HTTP 500
+    transport = client._transport  # type: ignore[attr-defined]
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"X-Requested-With": "XMLHttpRequest"},
+    ) as member_client:
+        await _register(member_client, email="dup-member@example.com", full_name="Dup Member")
+    m1, m2 = await asyncio.gather(
+        client.post(
+            "/api/v1/organizations/current/members",
+            headers={"X-Organization-Id": org_id},
+            json={"email": "dup-member@example.com", "role": "reviewer"},
+        ),
+        client.post(
+            "/api/v1/organizations/current/members",
+            headers={"X-Organization-Id": org_id},
+            json={"email": "dup-member@example.com", "role": "reviewer"},
+        ),
+    )
+    assert sorted([m1.status_code, m2.status_code]) == [201, 409]
+
+    # 4. Invite DB commit completes BEFORE external SMTP send executes, and survives SMTP failure
+    invite_committed_before_smtp = False
+
+    class _CheckingSMTPFailProvider:
+        async def send_organization_invite(
+            self, to_email: str, *, organization_name: str, role: str, invite_url: str
+        ) -> None:
+            nonlocal invite_committed_before_smtp
+            _ = (organization_name, role, invite_url)
+            async with admin_session_factory() as check_db:
+                cnt = int(
+                    (
+                        await check_db.execute(
+                            text(
+                                "SELECT COUNT(*) FROM public.organization_invites "
+                                "WHERE organization_id = :o AND email = :e"
+                            ),
+                            {"o": org_id, "e": to_email},
+                        )
+                    ).scalar_one()
+                )
+                invite_committed_before_smtp = cnt == 1
+            raise OSError("SMTP relay down")
+
+    monkeypatch.setattr(
+        "app.organizations.service.get_email_provider",
+        lambda _cfg: _CheckingSMTPFailProvider(),
+    )
+    inv_res = await client.post(
+        "/api/v1/organizations/current/invites",
+        headers={"X-Organization-Id": org_id},
+        json={"email": "committed-first@example.com", "role": "viewer"},
+    )
+    assert inv_res.status_code == 201
+    assert invite_committed_before_smtp is True
+    log_out = capsys.readouterr().out
+    assert "organization_invite_email_failed" in log_out
+    assert "committed-first@example.com" not in log_out
+
+    # 5. Inviting into a deactivating organization is rejected cleanly (409)
+    from app.auth.models import User as AuthUser
+    from app.organizations.models import Organization
+
+    async with admin_session_factory() as db:
+        await db.execute(
+            text(
+                "UPDATE public.organizations SET lifecycle_status = 'deactivating', "
+                "lifecycle_generation = lifecycle_generation + 1 WHERE id = :oid"
+            ),
+            {"oid": uuid.UUID(org_id)},
+        )
+        await db.commit()
+        actor = (
+            await db.execute(select(AuthUser).where(AuthUser.email == "inv-race@example.com"))
+        ).scalar_one()
+        org_row = (
+            await db.execute(select(Organization).where(Organization.id == uuid.UUID(org_id)))
+        ).scalar_one()
+
+    app_session_factory = client._transport.app.state.db.session_factory  # type: ignore[attr-defined]
+    async with app_session_factory() as app_db:
+        with pytest.raises(ConflictError) as deact_inv_exc:
+            await OrganizationService.create_invite(
+                app_db,
+                org=org_row,
+                actor=actor,
+                email="blocked-deact@example.com",
+                role=OrgRole.VIEWER,
+                settings=get_test_settings(),
+            )
+        assert deact_inv_exc.value.code == "org_not_active"
+
+
+async def test_concurrent_accept_invite_and_remove_member_consistency(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from app.auth.email import get_dev_outbox
+    from app.auth.models import Session, User
+    from app.core.exceptions import NotFoundError
+    from app.organizations.models import OrganizationInvite
+
+    transport = client._transport  # type: ignore[attr-defined]
+    session_factory = transport.app.state.db.session_factory  # type: ignore[attr-defined]
+    csrf = {"X-Requested-With": "XMLHttpRequest"}
+
+    async def _wait_for_advisory_waiter() -> None:
+        for _ in range(200):
+            async with admin_session_factory() as check_db:
+                waiters = int(
+                    (
+                        await check_db.execute(
+                            text(
+                                "SELECT COUNT(*) FROM pg_locks "
+                                "WHERE locktype = 'advisory' "
+                                "AND mode = 'ExclusiveLock' AND NOT granted"
+                            )
+                        )
+                    ).scalar_one()
+                )
+            if waiters >= 1:
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("Timed out waiting for PostgreSQL advisory lock contention")
+
+    async def _assert_org_a_session_invariant(target_uid: uuid.UUID, org_uuid: uuid.UUID) -> bool:
+        async with admin_session_factory() as db:
+            member_row = (
+                await db.execute(
+                    select(OrganizationMember).where(
+                        OrganizationMember.organization_id == org_uuid,
+                        OrganizationMember.user_id == target_uid,
+                    )
+                )
+            ).scalar_one_or_none()
+            sess_rows = (
+                (
+                    await db.execute(
+                        select(Session).where(
+                            Session.user_id == target_uid,
+                            Session.active_organization_id == org_uuid,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if member_row is None:
+                assert sess_rows == []
+                return False
+            assert len(sess_rows) >= 1
+            return True
+
+    async with AsyncClient(transport=transport, base_url="http://test", headers=csrf) as adm:
+        await _register(adm, email="inv-rem-adm@example.com", full_name="Inv Rem Admin")
+        org_a = (await adm.post("/api/v1/organizations", json={"name": "Invite Race Org"})).json()
+        org_a_id = org_a["id"]
+        org_a_uuid = uuid.UUID(org_a_id)
+
+        invitee_uid_str = await _register(
+            client, email="invitee-race@example.com", full_name="Invitee Race"
+        )
+        invitee_uid = uuid.UUID(invitee_uid_str)
+        other_org = (
+            await client.post("/api/v1/organizations", json={"name": "Other Home Org"})
+        ).json()
+        other_org_uuid = uuid.UUID(other_org["id"])
+
+        # Order A: Invite issued -> user added manually (invite stays active) -> accept_invite
+        # locks org_members first, remove_member contends on pg_advisory_xact_lock, then runs.
+        get_dev_outbox().clear()
+        inv_a = await adm.post(
+            "/api/v1/organizations/current/invites",
+            headers={"X-Organization-Id": org_a_id},
+            json={"email": "invitee-race@example.com", "role": "reviewer"},
+        )
+        assert inv_a.status_code == 201
+        raw_token_a = get_dev_outbox()[-1].action_url.split("token=")[-1]
+
+        add_a = await adm.post(
+            "/api/v1/organizations/current/members",
+            headers={"X-Organization-Id": org_a_id},
+            json={"email": "invitee-race@example.com", "role": "reviewer"},
+        )
+        assert add_a.status_code == 201
+        member_a_id = uuid.UUID(add_a.json()["id"])
+
+        async with admin_session_factory() as db:
+            adm_user = (
+                await db.execute(select(User).where(User.email == "inv-rem-adm@example.com"))
+            ).scalar_one()
+            invitee_user = (
+                await db.execute(select(User).where(User.id == invitee_uid))
+            ).scalar_one()
+            sess_a = (
+                await db.execute(select(Session).where(Session.user_id == invitee_uid))
+            ).scalar_one()
+
+        accept_locked = asyncio.Event()
+
+        async def _accept_first() -> None:
+            async with session_factory() as acc_db:
+                acc_sess = (
+                    await acc_db.execute(select(Session).where(Session.id == sess_a.id))
+                ).scalar_one()
+                await OrganizationService.accept_invite(
+                    acc_db, user=invitee_user, session=acc_sess, raw_token=raw_token_a
+                )
+                accept_locked.set()
+                await _wait_for_advisory_waiter()
+                await acc_db.commit()
+
+        async def _remove_after_accept() -> None:
+            await accept_locked.wait()
+            async with session_factory() as rem_db:
+                await set_tenant_context(rem_db, org_a_uuid)
+                await OrganizationService.remove_member(
+                    rem_db,
+                    organization_id=org_a_uuid,
+                    actor=adm_user,
+                    member_id=member_a_id,
+                )
+                await rem_db.commit()
+
+        await asyncio.gather(_accept_first(), _remove_after_accept())
+        assert await _assert_org_a_session_invariant(invitee_uid, org_a_uuid) is False
+
+        # Single-use invite_a remains accepted and cannot be replayed
+        async with session_factory() as check_db:
+            with pytest.raises(NotFoundError):
+                await OrganizationService.accept_invite(
+                    check_db, user=invitee_user, session=sess_a, raw_token=raw_token_a
+                )
+
+        # Order B: Remove acquires org_members first, accept_invite contends on lock, then
+        # accept_invite recreates membership & assigns session cleanly (state agrees).
+        get_dev_outbox().clear()
+        inv_b = await adm.post(
+            "/api/v1/organizations/current/invites",
+            headers={"X-Organization-Id": org_a_id},
+            json={"email": "invitee-race@example.com", "role": "viewer"},
+        )
+        assert inv_b.status_code == 201
+        raw_token_b = get_dev_outbox()[-1].action_url.split("token=")[-1]
+
+        add_b = await adm.post(
+            "/api/v1/organizations/current/members",
+            headers={"X-Organization-Id": org_a_id},
+            json={"email": "invitee-race@example.com", "role": "reviewer"},
+        )
+        assert add_b.status_code == 201
+        member_b_id = uuid.UUID(add_b.json()["id"])
+
+        async with admin_session_factory() as db:
+            sess_b = (
+                await db.execute(select(Session).where(Session.user_id == invitee_uid))
+            ).scalar_one()
+            sess_b.active_organization_id = other_org_uuid
+            await db.commit()
+
+        rem_locked = asyncio.Event()
+
+        async def _remove_first() -> None:
+            async with session_factory() as rem_db:
+                await set_tenant_context(rem_db, org_a_uuid)
+                await OrganizationService.remove_member(
+                    rem_db,
+                    organization_id=org_a_uuid,
+                    actor=adm_user,
+                    member_id=member_b_id,
+                )
+                rem_locked.set()
+                await _wait_for_advisory_waiter()
+                await rem_db.commit()
+
+        async def _accept_after_remove() -> None:
+            await rem_locked.wait()
+            async with session_factory() as acc_db:
+                acc_sess = (
+                    await acc_db.execute(select(Session).where(Session.id == sess_b.id))
+                ).scalar_one()
+                await OrganizationService.accept_invite(
+                    acc_db, user=invitee_user, session=acc_sess, raw_token=raw_token_b
+                )
+                await acc_db.commit()
+
+        await asyncio.gather(_remove_first(), _accept_after_remove())
+        assert await _assert_org_a_session_invariant(invitee_uid, org_a_uuid) is True
+
+        async with admin_session_factory() as db:
+            inv_row_b = (
+                await db.execute(
+                    select(OrganizationInvite).where(
+                        OrganizationInvite.id == uuid.UUID(inv_b.json()["id"])
+                    )
+                )
+            ).scalar_one()
+            assert inv_row_b.accepted_at is not None
+
+        # Replay of token B must fail (single-use)
+        async with session_factory() as replay_db:
+            with pytest.raises(NotFoundError):
+                await OrganizationService.accept_invite(
+                    replay_db, user=invitee_user, session=sess_b, raw_token=raw_token_b
+                )
+
+        # Simultaneous Barrier(2) race: remove current member while accepting outstanding invite
+        # Reset: add manual membership first (leave member existing, invite active)
+        get_dev_outbox().clear()
+        inv_c = await adm.post(
+            "/api/v1/organizations/current/invites",
+            headers={"X-Organization-Id": org_a_id},
+            json={
+                "email": "invitee-race@example.com",
+                "role": "reviewer",
+                "replace_existing": True,
+            },
+        )
+        # Invitee is currently a member from Order B; remove first so invite can be issued cleanly
+        assert inv_c.status_code == 409
+        async with admin_session_factory() as db:
+            cur_mem = (
+                await db.execute(
+                    select(OrganizationMember).where(
+                        OrganizationMember.organization_id == org_a_uuid,
+                        OrganizationMember.user_id == invitee_uid,
+                    )
+                )
+            ).scalar_one()
+        del_cur = await adm.delete(
+            f"/api/v1/organizations/current/members/{cur_mem.id}",
+            headers={"X-Organization-Id": org_a_id},
+        )
+        assert del_cur.status_code == 200
+
+        inv_c = await adm.post(
+            "/api/v1/organizations/current/invites",
+            headers={"X-Organization-Id": org_a_id},
+            json={"email": "invitee-race@example.com", "role": "reviewer"},
+        )
+        assert inv_c.status_code == 201
+        raw_token_c = get_dev_outbox()[-1].action_url.split("token=")[-1]
+
+        add_c = await adm.post(
+            "/api/v1/organizations/current/members",
+            headers={"X-Organization-Id": org_a_id},
+            json={"email": "invitee-race@example.com", "role": "reviewer"},
+        )
+        assert add_c.status_code == 201
+        member_c_id = uuid.UUID(add_c.json()["id"])
+
+        async with admin_session_factory() as db:
+            sess_c = (
+                await db.execute(select(Session).where(Session.user_id == invitee_uid))
+            ).scalar_one()
+            sess_c.active_organization_id = other_org_uuid
+            await db.commit()
+
+        race_barrier = asyncio.Barrier(2)
+
+        async def _barrier_accept() -> None:
+            await race_barrier.wait()
+            async with session_factory() as acc_db:
+                acc_sess = (
+                    await acc_db.execute(select(Session).where(Session.id == sess_c.id))
+                ).scalar_one()
+                await OrganizationService.accept_invite(
+                    acc_db, user=invitee_user, session=acc_sess, raw_token=raw_token_c
+                )
+                await acc_db.commit()
+
+        async def _barrier_remove() -> None:
+            await race_barrier.wait()
+            async with session_factory() as rem_db:
+                await set_tenant_context(rem_db, org_a_uuid)
+                await OrganizationService.remove_member(
+                    rem_db,
+                    organization_id=org_a_uuid,
+                    actor=adm_user,
+                    member_id=member_c_id,
+                )
+                await rem_db.commit()
+
+        await asyncio.gather(_barrier_accept(), _barrier_remove())
+        await _assert_org_a_session_invariant(invitee_uid, org_a_uuid)
+        async with session_factory() as replay_c_db:
+            with pytest.raises(NotFoundError):
+                await OrganizationService.accept_invite(
+                    replay_c_db, user=invitee_user, session=sess_c, raw_token=raw_token_c
+                )

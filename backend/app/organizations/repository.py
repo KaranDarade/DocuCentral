@@ -90,13 +90,30 @@ class OrganizationRepository:
         return [(r[0], r[1]) for r in rows]
 
     @staticmethod
+    async def acquire_members_lock(session: AsyncSession, *, organization_id: UUID) -> None:
+        """Serialize organization membership mutations per organization within TX."""
+        lock_key = f"org_members:{organization_id}"
+        await session.execute(
+            text(
+                "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(:lock_key, 0))"
+            ),
+            {"lock_key": lock_key},
+        )
+
+    @staticmethod
     async def get_member_by_id(
-        session: AsyncSession, *, organization_id: UUID, member_id: UUID
+        session: AsyncSession,
+        *,
+        organization_id: UUID,
+        member_id: UUID,
+        for_update: bool = False,
     ) -> OrganizationMember | None:
         stmt = select(OrganizationMember).where(
             OrganizationMember.id == member_id,
             OrganizationMember.organization_id == organization_id,
         )
+        if for_update:
+            stmt = stmt.with_for_update()
         return (await session.execute(stmt)).scalar_one_or_none()
 
     @staticmethod
@@ -235,15 +252,23 @@ class OrganizationRepository:
     @staticmethod
     async def remove_member_and_clear_sessions(
         session: AsyncSession, *, organization_id: UUID, member: OrganizationMember
-    ) -> None:
+    ) -> int:
         """Atomically remove membership and clear active_organization_id on affected sessions."""
         user_id = member.user_id
-        await session.execute(delete(OrganizationMember).where(OrganizationMember.id == member.id))
-        await session.execute(
-            update(Session)
-            .where(
-                Session.user_id == user_id,
-                Session.active_organization_id == organization_id,
+        res = await session.execute(
+            delete(OrganizationMember).where(
+                OrganizationMember.id == member.id,
+                OrganizationMember.organization_id == organization_id,
             )
-            .values(active_organization_id=None)
         )
+        deleted = int(res.rowcount or 0)  # type: ignore[attr-defined]
+        if deleted:
+            await session.execute(
+                update(Session)
+                .where(
+                    Session.user_id == user_id,
+                    Session.active_organization_id == organization_id,
+                )
+                .values(active_organization_id=None)
+            )
+        return deleted
