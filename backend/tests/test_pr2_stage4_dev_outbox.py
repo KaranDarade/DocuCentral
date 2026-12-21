@@ -61,12 +61,19 @@ def test_dev_outbox_environment_and_provider_gate() -> None:
         )
         assert is_dev_outbox_enabled(smtp_cfg) is False
 
-    for bad_env in ("staging", "stage", "production", "prod", "qa", "", "unknown"):
-        if bad_env in {"staging", "stage", "production", "prod"}:
-            cfg = _build_settings(**{**_valid_prod_overrides(), "app_env": bad_env})
-        else:
-            cfg = _build_settings(app_env=bad_env, email_provider="console")
+    for bad_env in ("staging", "stage", "production", "prod"):
+        cfg = _build_settings(**{**_valid_prod_overrides(), "app_env": bad_env})
         assert is_dev_outbox_enabled(cfg) is False
+
+    base_console_cfg = _build_settings(app_env="development", email_provider="console")
+    for unsupported_env in ("qa", "", "unknown"):
+        with pytest.raises(ValidationError, match="Unsupported APP_ENV"):
+            _build_settings(app_env=unsupported_env, email_provider="console")
+        # Defense-in-depth: outbox helper still fails closed even if constructed via model_copy
+        assert (
+            is_dev_outbox_enabled(base_console_cfg.model_copy(update={"app_env": unsupported_env}))
+            is False
+        )
 
     # Production/staging Settings fail closed if DEV_OUTBOX_PROXY_SECRET or CIDRs are set
     with pytest.raises(ValidationError, match="DEV_OUTBOX_PROXY_SECRET"):

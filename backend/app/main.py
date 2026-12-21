@@ -1,5 +1,6 @@
 """FastAPI application factory, health endpoints, middleware, and router registration."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -12,12 +13,14 @@ from app.audit.router import router as audit_router
 from app.auth.dev_outbox import is_dev_outbox_enabled
 from app.auth.dev_outbox import router as dev_outbox_router
 from app.auth.router import router as auth_router
-from app.core.config import Settings, get_settings
+from app.core.config import _DEPLOYED_ENVS, Settings, get_settings
 from app.core.database import DatabaseManager
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import (
+    _UPLOAD_FRAMING_OVERHEAD_BYTES,
     CSRFSPAHeaderMiddleware,
+    MaxBodySizeMiddleware,
     RequestIDAndLoggingMiddleware,
     SecurityHeadersMiddleware,
 )
@@ -30,6 +33,8 @@ from app.processing.router import router as processing_router
 from app.rag.router import router as rag_router
 from app.reviews.router import router as reviews_router
 from app.workflows.router import router as workflows_router
+
+_HEALTH_READY_TIMEOUT_SECONDS = 3.0
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -45,10 +50,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             await db_manager.dispose()
 
+    is_deployed = cfg.app_env.lower().strip() in _DEPLOYED_ENVS
     app = FastAPI(
         title=cfg.app_name,
         version=cfg.app_version,
         description="Enterprise Document Intelligence & AI-Powered Workflow Automation Platform",
+        docs_url=None if is_deployed else "/docs",
+        redoc_url=None if is_deployed else "/redoc",
+        openapi_url=None if is_deployed else "/openapi.json",
         lifespan=lifespan,
     )
 
@@ -56,9 +65,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if settings is not None:
         app.dependency_overrides[get_settings] = lambda: cfg
 
-    # Middleware order: outermost runs first
+    # Starlette add_middleware uses LIFO ordering: last added executes outermost (first).
+    # Incoming order:
+    # RequestIDAndLogging -> CORSMiddleware -> SecurityHeaders -> CSRFSPAHeader -> MaxBodySize
+    app.add_middleware(
+        MaxBodySizeMiddleware,
+        upload_max_bytes=cfg.max_upload_size_bytes + _UPLOAD_FRAMING_OVERHEAD_BYTES,
+    )
     app.add_middleware(CSRFSPAHeaderMiddleware)
-    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware, hsts_enabled=cfg.session_cookie_secure)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
@@ -75,9 +90,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health/ready", tags=["health"])
     async def health_ready(request: Request) -> JSONResponse:
         db_manager: DatabaseManager = request.app.state.db
-        try:
+
+        async def _check_db() -> None:
             async with db_manager.session_factory() as session:
                 await session.execute(text("SELECT 1"))
+
+        try:
+            await asyncio.wait_for(_check_db(), timeout=_HEALTH_READY_TIMEOUT_SECONDS)
             return JSONResponse(
                 status_code=200,
                 content={"status": "ready", "database": "connected", "version": cfg.app_version},

@@ -320,3 +320,41 @@ async def test_production_settings_issue_secure_httponly_samesite_cookies() -> N
 
     assert cfg.session_cookie_secure is True
     assert cfg.trust_proxy_headers is True
+
+
+def test_app_env_trusted_proxy_cidrs_and_smtp_tls_validation() -> None:
+    valid = _valid_staging_kwargs()
+
+    for bad_env in ("qa", "sandbox", "", "staging-2", "unknown"):
+        with pytest.raises(ValidationError, match="Unsupported APP_ENV"):
+            Settings(**{**valid, "app_env": bad_env})
+
+    for valid_local in ("development", "dev", "local", "test"):
+        local_cfg = Settings(
+            app_env=valid_local,
+            secret_key="test-secret-key-at-least-thirty-two-chars-long",
+            database_url="postgresql+asyncpg://u:p@127.0.0.1:5432/db",
+        )
+        assert local_cfg.app_env == valid_local
+
+    for bad_proxy in (
+        [""],
+        ["not-a-cidr"],
+        ["0.0.0.0/0"],
+        ["::/0"],
+        ["0.0.0.0/1"],
+        ["2000::/3"],
+    ):
+        with pytest.raises(ValidationError, match="TRUSTED_PROXY_CIDRS"):
+            Settings(**{**valid, "trusted_proxy_cidrs": bad_proxy})
+
+    for bad_deployed_env in ("staging", "stage", "production", "prod"):
+        with pytest.raises(ValidationError, match="SMTP_USE_TLS"):
+            Settings(
+                **{
+                    **valid,
+                    "app_env": bad_deployed_env,
+                    "email_provider": "smtp",
+                    "smtp_use_tls": False,
+                }
+            )
