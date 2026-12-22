@@ -1311,12 +1311,14 @@ async def test_worker_recovers_from_transient_db_error_and_handles_sigterm(
         assert completed is True
         assert call_count >= 3
 
-        # Trigger installed SIGTERM handler -> loop exits gracefully
+        # Deliver real SIGTERM so POSIX exercises loop.add_signal_handler() wakeup
+        # and Windows exercises the signal.signal() fallback without terminating pytest.
         handler = signal.getsignal(signal.SIGTERM)
-        if callable(handler):
-            handler(signal.SIGTERM, None)
+        assert callable(handler)
+        if os.name == "nt":
+            signal.raise_signal(signal.SIGTERM)
         else:
-            loop_task.cancel()
+            os.kill(os.getpid(), signal.SIGTERM)
         await asyncio.wait_for(loop_task, timeout=5)
     finally:
         if not loop_task.done():
