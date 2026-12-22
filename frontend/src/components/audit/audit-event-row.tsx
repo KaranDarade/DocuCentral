@@ -45,11 +45,13 @@ export function AuditEventRow({
     >
       <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-medium break-words text-[#111827]">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="min-w-0 font-medium break-words [overflow-wrap:anywhere] text-[#111827]">
               {ev.summary}
             </span>
-            <Badge variant="secondary">{ev.action}</Badge>
+            <Badge variant="secondary" className="max-w-full break-all">
+              {ev.action}
+            </Badge>
             {isPermanentDelete && (
               <Badge
                 variant="warning"
@@ -67,31 +69,31 @@ export function AuditEventRow({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
-            <span className="inline-flex min-w-0 items-center gap-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">
+            <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1">
               <UserIcon className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-              <span className="font-medium break-all text-slate-700">
+              <span className="font-medium [overflow-wrap:anywhere] text-slate-700">
                 {ev.actor_name}
               </span>
               {ev.actor_email && (
-                <span className="break-all text-slate-500">
+                <span className="[overflow-wrap:anywhere] text-slate-500">
                   ({ev.actor_email})
                 </span>
               )}
             </span>
 
             {ev.document_filename && (
-              <span className="inline-flex min-w-0 items-center gap-1">
+              <span className="inline-flex min-w-0 max-w-full items-center gap-1">
                 <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                 {ev.document_id && !isArchived && !isPermanentDelete ? (
                   <Link
                     href={`/documents/${ev.document_id}`}
-                    className="font-medium break-all text-[#0F766E] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F766E]"
+                    className="min-w-0 font-medium [overflow-wrap:anywhere] text-[#0F766E] hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F766E]"
                   >
                     {ev.document_filename}
                   </Link>
                 ) : (
-                  <span className="font-medium break-all text-slate-700">
+                  <span className="min-w-0 font-medium [overflow-wrap:anywhere] text-slate-700">
                     {ev.document_filename}
                   </span>
                 )}

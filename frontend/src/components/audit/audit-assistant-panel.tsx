@@ -391,7 +391,7 @@ export function AuditAssistantPanel({
   const suggestionsData = suggestionsQuery.data;
 
   return (
-    <div className="space-y-4 overflow-x-hidden">
+    <div className="min-w-0 space-y-4">
       {/* External AI Privacy & Provider Status Banner */}
       {suggestionsQuery.isLoading ? (
         <Alert variant="info" role="status" className="flex items-center gap-2">

@@ -94,13 +94,20 @@ class DocumentRepository:
         organization_id: UUID,
         document_id: UUID,
         for_update: bool = False,
+        include_archived: bool = False,
     ) -> Document | None:
-        stmt = select(Document).where(
+        filters = [
             Document.id == document_id,
             Document.organization_id == organization_id,
-            Document.deleted_at.is_(None),
-            Document.status != DocumentStatus.ARCHIVED,
-        )
+        ]
+        if not include_archived:
+            filters.extend(
+                [
+                    Document.deleted_at.is_(None),
+                    Document.status != DocumentStatus.ARCHIVED,
+                ]
+            )
+        stmt = select(Document).where(*filters)
         if for_update:
             stmt = stmt.with_for_update()
         return (await session.execute(stmt)).scalar_one_or_none()

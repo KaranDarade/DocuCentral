@@ -239,8 +239,8 @@ export default function DevOutboxPage() {
             </CardContent>
           </Card>
         ) : (
-          <div className="grid gap-6 lg:grid-cols-[360px_1fr]">
-            <Card className="h-fit">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-[340px_minmax(0,1fr)]">
+            <Card className="h-fit min-w-0">
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">Inbox ({items.length})</CardTitle>
                 <CardDescription>
@@ -281,16 +281,16 @@ export default function DevOutboxPage() {
               </CardContent>
             </Card>
 
-            <Card>
+            <Card className="min-w-0">
               <CardHeader className="space-y-2 border-b border-slate-100">
                 <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
-                    <CardTitle className="text-base">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <CardTitle className="break-words [overflow-wrap:anywhere] text-base">
                       {detail?.subject ?? "Select an email"}
                     </CardTitle>
                     {detail && (
-                      <CardDescription>
-                        To <span className="font-medium text-slate-800">{detail.to}</span> ·{" "}
+                      <CardDescription className="break-words [overflow-wrap:anywhere]">
+                        To <span className="font-medium break-all text-slate-800">{detail.to}</span> ·{" "}
                         {new Date(detail.created_at).toLocaleString()}
                       </CardDescription>
                     )}
@@ -319,8 +319,8 @@ export default function DevOutboxPage() {
                 </div>
 
                 {safeHref && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-teal-200 bg-teal-50/60 px-3 py-2 text-xs">
-                    <span className="truncate font-mono text-teal-900">
+                  <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-teal-200 bg-teal-50/60 px-3 py-2 text-xs">
+                    <span className="min-w-0 flex-1 break-all font-mono text-teal-900">
                       {safeHref}
                     </span>
                     <a
@@ -354,10 +354,10 @@ export default function DevOutboxPage() {
                     title="Email HTML preview"
                     sandbox=""
                     srcDoc={detail.html_body}
-                    className="h-[360px] w-full rounded-md border border-slate-200 bg-white"
+                    className="h-[50vh] min-h-[280px] w-full rounded-md border border-slate-200 bg-white sm:h-[360px]"
                   />
                 ) : (
-                  <pre className="overflow-x-auto whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-50 p-4 font-mono text-xs text-slate-800">
+                  <pre className="overflow-x-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-md border border-slate-200 bg-slate-50 p-4 font-mono text-xs text-slate-800">
                     {detail.body || detail.action_url}
                   </pre>
                 )}

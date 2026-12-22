@@ -1,18 +1,20 @@
 """Pydantic schemas for processing jobs."""
 
 from datetime import datetime
-from typing import Any
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+PipelineJobType = Literal["parse_document", "classify_extract", "index_document"]
+
 
 class EnqueueJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     document_id: UUID
-    document_ver: int = Field(default=1, ge=1)
-    job_type: str = Field(min_length=2, max_length=80)
-    content_sha256: str = Field(min_length=8, max_length=128)
-    payload: dict[str, Any] = Field(default_factory=dict)
+    document_ver: int | None = Field(default=None, ge=1)
+    job_type: PipelineJobType
     priority: int = Field(default=0, ge=-10, le=10)
 
 

@@ -371,7 +371,10 @@ export default function ChatPage() {
                 {detailQuery.data?.title ?? "Ask Your Documents"}
               </CardTitle>
               {detailQuery.data && (
-                <Badge variant="outline">
+                <Badge
+                  variant="outline"
+                  className="max-w-full whitespace-normal text-left [overflow-wrap:anywhere]"
+                >
                   {detailQuery.data.document_ids.length > 0
                     ? `Scoped: ${detailQuery.data.document_ids
                         .map((id) => docTitleMap.get(id) ?? id.slice(0, 8))
@@ -386,24 +389,24 @@ export default function ChatPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-1 flex-col justify-between gap-4">
-            <div className="max-h-[480px] space-y-4 overflow-y-auto pr-1">
+            <div className="max-h-[55dvh] min-h-[220px] space-y-4 overflow-y-auto pr-1 sm:max-h-[480px]">
               {(detailQuery.data?.messages ?? []).map((m) => (
                 <div
                   key={m.id}
                   className={`rounded-lg p-3.5 text-sm ${
                     m.role === "user"
-                      ? "ml-8 bg-[#111827] text-white"
-                      : "mr-4 border border-slate-200 bg-slate-50 text-[#111827]"
+                      ? "ml-3 bg-[#111827] text-white sm:ml-8"
+                      : "mr-2 border border-slate-200 bg-slate-50 text-[#111827] sm:mr-4"
                   }`}
                 >
-                  <p className="whitespace-pre-wrap">{m.content}</p>
+                  <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{m.content}</p>
                   {m.citations && m.citations.length > 0 && (
                     <div className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-200 pt-2">
                       {m.citations.map((cit) => (
                         <Link
                           key={cit.chunk_id}
                           href={`/documents/${cit.document_id}`}
-                          className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 text-[11px] font-medium text-[#0F766E] border border-slate-200 hover:bg-slate-100"
+                          className="inline-flex max-w-full items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium [overflow-wrap:anywhere] text-[#0F766E] hover:bg-slate-100"
                         >
                           [{cit.index}] {cit.document_title} p.{cit.page_number}
                         </Link>
@@ -414,14 +417,18 @@ export default function ChatPage() {
               ))}
 
               {(streamingText || sending) && (
-                <div className="mr-4 rounded-lg border border-teal-200 bg-teal-50/40 p-3.5 text-sm text-[#111827]">
-                  <p className="whitespace-pre-wrap">
+                <div className="mr-2 rounded-lg border border-teal-200 bg-teal-50/40 p-3.5 text-sm text-[#111827] sm:mr-4">
+                  <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                     {streamingText || "Searching documents..."}
                   </p>
                   {streamingCitations.length > 0 && (
                     <div className="mt-2 flex flex-wrap gap-1.5">
                       {streamingCitations.map((cit) => (
-                        <Badge key={cit.chunk_id} variant="success">
+                        <Badge
+                          key={cit.chunk_id}
+                          variant="success"
+                          className="max-w-full whitespace-normal text-left [overflow-wrap:anywhere]"
+                        >
                           [{cit.index}] {cit.document_title} p.{cit.page_number}
                         </Badge>
                       ))}
@@ -431,7 +438,7 @@ export default function ChatPage() {
               )}
             </div>
 
-            <form onSubmit={handleSendQuestion} className="flex gap-2">
+            <form onSubmit={handleSendQuestion} className="flex flex-col gap-2 sm:flex-row">
               <Input
                 aria-label="Ask a question"
                 placeholder="Ask about vendor terms, invoice totals, or clauses..."

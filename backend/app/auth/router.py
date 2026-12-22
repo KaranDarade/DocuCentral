@@ -36,7 +36,6 @@ def _set_session_cookie(response: Response, raw_token: str, settings: Settings) 
         secure=settings.session_cookie_secure,
         samesite="lax",
         path="/",
-        max_age=settings.session_absolute_expiry_hours * 3600,
     )
 
 

@@ -1,13 +1,18 @@
 """Lazy, memory-bounded OCR abstraction using Apache-2.0 RapidOCR."""
 
 import io
-from threading import Lock
+import warnings
+from threading import Lock, Semaphore
 from typing import Any, Protocol
 
 import structlog
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 logger = structlog.get_logger("docucentral.ocr")
+
+MAX_IMAGE_PIXELS = 25_000_000
+MAX_IMAGE_DIMENSION = 10_000
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
 class OCREngine(Protocol):
@@ -19,9 +24,10 @@ class OCREngine(Protocol):
 class RapidOCREngine:
     """Lazy singleton wrapper around rapidocr-onnxruntime to bound idle memory usage."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_concurrent_ocr: int = 2) -> None:
         self._engine: Any = None
         self._lock = Lock()
+        self._ocr_semaphore = Semaphore(max(1, max_concurrent_ocr))
 
     def _get_engine(self) -> Any:
         if self._engine is None:
@@ -36,12 +42,29 @@ class RapidOCREngine:
         try:
             import numpy as np
 
-            with Image.open(io.BytesIO(image_bytes)) as img:
-                rgb = img.convert("RGB")
-                arr = np.asarray(rgb)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(io.BytesIO(image_bytes)) as img:
+                    width, height = img.size
+                    if (
+                        width <= 0
+                        or height <= 0
+                        or width > MAX_IMAGE_DIMENSION
+                        or height > MAX_IMAGE_DIMENSION
+                        or (width * height) > MAX_IMAGE_PIXELS
+                    ):
+                        raise Image.DecompressionBombError(
+                            f"Image dimensions ({width}x{height}) exceed safe pixel limit."
+                        )
+                    rgb = img.convert("RGB")
+                    try:
+                        arr = np.asarray(rgb)
+                    finally:
+                        rgb.close()
 
-            engine = self._get_engine()
-            result, _ = engine(arr)
+            with self._ocr_semaphore:
+                engine = self._get_engine()
+                result, _ = engine(arr)
             if not result:
                 return "", None
             lines: list[str] = []
@@ -55,6 +78,12 @@ class RapidOCREngine:
                         confs.append(conf)
             mean_conf = round(sum(confs) / len(confs), 4) if confs else None
             return "\n".join(lines), mean_conf
+        except (
+            Image.DecompressionBombError,
+            Image.DecompressionBombWarning,
+            UnidentifiedImageError,
+        ):
+            raise
         except Exception as exc:
             logger.warning("ocr_failed", error=f"{type(exc).__name__}: {exc}")
             return "", None

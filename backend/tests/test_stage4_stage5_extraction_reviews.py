@@ -160,20 +160,14 @@ async def test_end_to_end_parse_extract_validation_failure_and_hitl_correction(
     doc2_id = up2.json()["id"]
     await worker.run_once(include_maintenance=False)
     await worker.run_once(include_maintenance=False)
-    # Force a second classify_extract invocation directly for the same doc version
+    # Force a second classify_extract invocation directly via document reprocessing
     dup_job = (
         await client.post(
-            "/api/v1/jobs",
+            f"/api/v1/documents/{doc2_id}/reprocess",
             headers={"X-Organization-Id": org_id},
-            json={
-                "document_id": doc2_id,
-                "document_ver": 1,
-                "job_type": "classify_extract",
-                "content_sha256": "force-rerun-sha",
-                "payload": {},
-            },
+            json={"job_type": "classify_extract"},
         )
-    ).json()["job"]
+    ).json()
     await worker.run_once(include_maintenance=False)
     assert dup_job is not None
     pending = [

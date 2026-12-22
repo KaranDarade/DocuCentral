@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import AuditPage from "@/app/(dashboard)/audit/page";
 import ActivityPage from "@/app/(dashboard)/activity/page";
 import DashboardLayout from "@/app/(dashboard)/layout";
 import { useOrgStore } from "@/lib/stores/org-store";
+import { clearTabSession, markTabSessionActive } from "@/lib/tab-session";
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: vi.fn() }),
@@ -61,8 +62,13 @@ const SAMPLE_EVENTS = {
 };
 
 describe("PR #2 Stage 2 Audit & Activity Pages", () => {
+  beforeEach(() => {
+    markTabSessionActive();
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
+    clearTabSession({ broadcast: false });
     useOrgStore.getState().setActiveOrgId(null);
   });
 

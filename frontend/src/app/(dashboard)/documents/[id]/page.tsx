@@ -232,7 +232,7 @@ export default function DocumentDetailPage() {
           aria-modal="true"
           aria-labelledby="archive-dialog-title"
         >
-          <Card className="w-full max-w-md border-slate-300 shadow-lg">
+          <Card className="max-h-[90dvh] w-full max-w-md overflow-y-auto border-slate-300 shadow-lg">
             <CardHeader>
               <CardTitle id="archive-dialog-title">Archive Document?</CardTitle>
               <CardDescription>
@@ -242,8 +242,8 @@ export default function DocumentDetailPage() {
             </CardHeader>
             <CardContent className="space-y-4">
               <div className="rounded border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
-                <p className="font-semibold text-[#111827]">{doc.title}</p>
-                <p className="mt-0.5 text-slate-500">{doc.original_filename}</p>
+                <p className="break-words [overflow-wrap:anywhere] font-semibold text-[#111827]">{doc.title}</p>
+                <p className="mt-0.5 break-all text-slate-500">{doc.original_filename}</p>
               </div>
               <div className="flex justify-end gap-2">
                 <Button
@@ -293,7 +293,7 @@ export default function DocumentDetailPage() {
           className={buttonVariants({
             variant: "outline",
             size: "sm",
-            className: "ml-auto",
+            className: "sm:ml-auto",
           })}
         >
           Go to Review Queue
@@ -407,7 +407,7 @@ export default function DocumentDetailPage() {
                   </div>
                 </CardHeader>
                 <CardContent>
-                  <pre className="whitespace-pre-wrap rounded bg-slate-50 p-3 text-xs text-slate-800">
+                  <pre className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded bg-slate-50 p-3 text-xs text-slate-800">
                     {p.extracted_text || "(blank page)"}
                   </pre>
                 </CardContent>
@@ -418,14 +418,14 @@ export default function DocumentDetailPage() {
       )}
 
       {tab === "preview" && (
-        <Card>
-          <CardContent className="p-4">
+        <Card className="min-w-0">
+          <CardContent className="p-3 sm:p-4">
             <DocumentFilePreview
               documentId={doc.id}
               title={doc.title}
               mimeType={doc.mime_type}
               originalFilename={doc.original_filename}
-              heightClassName="h-[640px]"
+              heightClassName="h-[52vh] min-h-[300px] sm:h-[640px]"
             />
           </CardContent>
         </Card>

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
+import { clearTabSession } from "@/lib/tab-session";
 import type {
   AuthResponse,
   DocumentTypeResponse,
@@ -177,6 +178,7 @@ export default function SettingsPage() {
         method: "DELETE",
       });
       if (isCurrent) {
+        clearTabSession();
         setActiveOrgId(null);
         queryClient.clear();
         router.replace("/login");
@@ -484,11 +486,13 @@ export default function SettingsPage() {
     setLoggingOutAll(true);
     try {
       await apiFetch("/api/v1/auth/logout-all", { method: "POST" });
+      clearTabSession();
       setActiveOrgId(null);
       queryClient.clear();
       router.replace("/login");
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
+        clearTabSession();
         setActiveOrgId(null);
         queryClient.clear();
         router.replace("/login");
@@ -878,9 +882,9 @@ export default function SettingsPage() {
       </Card>
 
       {drainingOrg && (
-        <Card className="border-amber-300">
+        <Card className="min-w-0 border-amber-300">
           <CardHeader>
-            <CardTitle className="text-amber-900">
+            <CardTitle className="break-words text-amber-900">
               Deactivation In Progress ({drainingOrg.name} · {drainingOrg.slug})
             </CardTitle>
             <CardDescription>
@@ -1026,12 +1030,12 @@ export default function SettingsPage() {
               return (
                 <div key={o.id} className="space-y-3 py-3 text-sm">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="space-y-0.5">
+                    <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-[#111827]">
+                        <span className="break-words font-medium text-[#111827]">
                           {o.name}
                         </span>
-                        <span className="font-mono text-xs text-slate-500">
+                        <span className="break-all font-mono text-xs text-slate-500">
                           {o.slug}
                         </span>
                         <Badge variant={isDraining ? "warning" : "secondary"}>
@@ -1077,7 +1081,7 @@ export default function SettingsPage() {
                       onSubmit={(e) => handleRestoreOrg(e, o.id)}
                       className="flex flex-wrap items-end gap-3 rounded-md border border-slate-200 bg-slate-50 p-3"
                     >
-                      <div className="min-w-[220px] flex-1 space-y-1">
+                      <div className="w-full space-y-1 sm:min-w-[220px] sm:flex-1">
                         <Label htmlFor={`restore-password-${o.id}`}>
                           Confirm Password to Restore {o.name} ({o.slug})
                         </Label>

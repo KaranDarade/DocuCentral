@@ -241,15 +241,15 @@ export default function AIOpsPage() {
               {(datasetsQuery.data ?? []).map((ds) => (
                 <div
                   key={ds.id}
-                  className="flex items-center justify-between py-2.5 text-sm"
+                  className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm"
                 >
-                  <div>
-                    <p className="font-medium text-[#111827]">{ds.name}</p>
+                  <div className="min-w-0 flex-1">
+                    <p className="break-words font-medium text-[#111827]">{ds.name}</p>
                     <p className="text-xs text-slate-500">
                       {new Date(ds.created_at).toLocaleDateString()}
                     </p>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex shrink-0 flex-wrap gap-2">
                     <Button
                       size="sm"
                       variant="ghost"
@@ -324,8 +324,8 @@ export default function AIOpsPage() {
                   key={r.id}
                   className="rounded border border-slate-200 p-3 text-xs space-y-1"
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-[#111827]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0 break-words font-semibold text-[#111827]">
                       {r.provider} / {r.model_name}
                     </span>
                     <Badge variant="success">

@@ -43,9 +43,11 @@ async def verify_storage_and_db_consistency(
     organization_id: UUID | None = None,
     verify_checksums: bool = False,
     prefix: str = "orgs/",
+    page_size: int = 1000,
 ) -> RecoveryAuditReport:
-    """Reconcile document_versions DB metadata against stored objects and SHA-256 digests."""
+    """Reconcile document_versions DB metadata against stored objects using paginated queries."""
     report = RecoveryAuditReport()
+    batch_limit = max(1, page_size)
     org_ids: list[UUID] = (
         [organization_id]
         if organization_id is not None
@@ -56,29 +58,11 @@ async def verify_storage_and_db_consistency(
         )
     )
 
-    versions: list[Any] = []
-    active_intent_keys: set[str] = set()
+    known_org_prefixes: set[str] = {f"orgs/{oid}/" for oid in org_ids}
+
     for org_id in org_ids:
         await set_tenant_context(db, org_id)
         params = {"org_id": org_id}
-        org_versions = (
-            (
-                await db.execute(
-                    text(
-                        """
-                        SELECT v.storage_key, v.size_bytes, v.content_sha256, d.deleted_at
-                        FROM public.document_versions AS v
-                        JOIN public.documents AS d ON d.id = v.document_id
-                        WHERE d.organization_id = :org_id
-                        """
-                    ),
-                    params,
-                )
-            )
-            .mappings()
-            .all()
-        )
-        versions.extend(org_versions)
 
         intent_res = await db.execute(
             text(
@@ -91,53 +75,97 @@ async def verify_storage_and_db_consistency(
             ),
             params,
         )
-        intent_rows = intent_res.mappings().all()
-        active_intent_keys.update(str(row["storage_key"]) for row in intent_rows)
+        active_intent_keys: set[str] = {str(row["storage_key"]) for row in intent_res.mappings()}
 
-    scan_prefix = f"orgs/{organization_id}/" if organization_id else prefix
-    stored_by_key: dict[str, int] = {}
-    async for entry in storage.iter_objects(prefix=scan_prefix):
-        stored_by_key[entry.storage_key] = entry.size_bytes
-    report.checked_objects = len(stored_by_key)
+        org_prefix = f"orgs/{org_id}/"
+        stored_by_key: dict[str, int] = {}
+        async for entry in storage.iter_objects(prefix=org_prefix):
+            stored_by_key[entry.storage_key] = entry.size_bytes
+        report.checked_objects += len(stored_by_key)
 
-    referenced_keys: set[str] = set()
-    for row in versions:
-        key = str(row["storage_key"])
-        referenced_keys.add(key)
-        if row["deleted_at"] is not None and key not in stored_by_key:
-            # Soft-deleted documents purged cleanly by retention are expected.
-            continue
-        report.checked_versions += 1
-        stored_size = stored_by_key.get(key)
-        if stored_size is None:
-            report.missing_in_storage.append(key)
-            continue
-        expected_size = int(row["size_bytes"])
-        if stored_size != expected_size:
-            report.size_mismatches.append(
-                {"storage_key": key, "expected_bytes": expected_size, "actual_bytes": stored_size}
-            )
-            continue
-        if verify_checksums:
-            hasher = hashlib.sha256()
-            async for chunk in storage.open_stream(key):
-                hasher.update(chunk)
-            actual_sha = hasher.hexdigest()
-            expected_sha = str(row["content_sha256"])
-            report.checksum_verified_count += 1
-            if actual_sha != expected_sha:
-                report.checksum_mismatches.append(
-                    {
-                        "storage_key": key,
-                        "expected_sha256": expected_sha,
-                        "actual_sha256": actual_sha,
-                    }
+        referenced_keys: set[str] = set()
+        cursor_id: UUID | None = None
+        while True:
+            if cursor_id is None:
+                stmt = text(
+                    """
+                    SELECT v.id, v.storage_key, v.size_bytes, v.content_sha256, d.deleted_at
+                    FROM public.document_versions AS v
+                    JOIN public.documents AS d ON d.id = v.document_id
+                    WHERE d.organization_id = :org_id
+                    ORDER BY v.id ASC
+                    LIMIT :limit
+                    """
                 )
+                query_params: dict[str, Any] = {"org_id": org_id, "limit": batch_limit}
+            else:
+                stmt = text(
+                    """
+                    SELECT v.id, v.storage_key, v.size_bytes, v.content_sha256, d.deleted_at
+                    FROM public.document_versions AS v
+                    JOIN public.documents AS d ON d.id = v.document_id
+                    WHERE d.organization_id = :org_id
+                      AND v.id > :cursor_id
+                    ORDER BY v.id ASC
+                    LIMIT :limit
+                    """
+                )
+                query_params = {"org_id": org_id, "cursor_id": cursor_id, "limit": batch_limit}
+            rows = (await db.execute(stmt, query_params)).mappings().all()
+            if not rows:
+                break
+            cursor_id = rows[-1]["id"]
 
-    for key in sorted(stored_by_key):
-        if key not in referenced_keys and key not in active_intent_keys:
-            report.orphaned_in_storage.append(key)
+            for row in rows:
+                key = str(row["storage_key"])
+                referenced_keys.add(key)
+                if row["deleted_at"] is not None and key not in stored_by_key:
+                    # Soft-deleted documents purged cleanly by retention are expected.
+                    continue
+                report.checked_versions += 1
+                stored_size = stored_by_key.get(key)
+                if stored_size is None:
+                    report.missing_in_storage.append(key)
+                    continue
+                expected_size = int(row["size_bytes"])
+                if stored_size != expected_size:
+                    report.size_mismatches.append(
+                        {
+                            "storage_key": key,
+                            "expected_bytes": expected_size,
+                            "actual_bytes": stored_size,
+                        }
+                    )
+                    continue
+                if verify_checksums:
+                    hasher = hashlib.sha256()
+                    async for chunk in storage.open_stream(key):
+                        hasher.update(chunk)
+                    actual_sha = hasher.hexdigest()
+                    expected_sha = str(row["content_sha256"])
+                    report.checksum_verified_count += 1
+                    if actual_sha != expected_sha:
+                        report.checksum_mismatches.append(
+                            {
+                                "storage_key": key,
+                                "expected_sha256": expected_sha,
+                                "actual_sha256": actual_sha,
+                            }
+                        )
+            if len(rows) < batch_limit:
+                break
 
+        for key in sorted(stored_by_key):
+            if key not in referenced_keys and key not in active_intent_keys:
+                report.orphaned_in_storage.append(key)
+
+    if organization_id is None:
+        async for entry in storage.iter_objects(prefix=prefix):
+            if not any(entry.storage_key.startswith(p) for p in known_org_prefixes):
+                report.checked_objects += 1
+                report.orphaned_in_storage.append(entry.storage_key)
+
+    report.orphaned_in_storage.sort()
     report.healthy = not (
         report.missing_in_storage
         or report.size_mismatches

@@ -3,6 +3,8 @@
 import asyncio
 import contextlib
 import random
+import signal
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -737,14 +739,41 @@ async def run_worker_forever(
                 job, session_factory=factory, settings=cfg
             ),
         )
+    effective_stop = stop_event or asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed_loop_signals: list[signal.Signals] = []
+    previous_signal_handlers: dict[signal.Signals, Any] = {}
+
+    if threading.current_thread() is threading.main_thread():
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                loop.add_signal_handler(sig, effective_stop.set)
+                installed_loop_signals.append(sig)
+            except (NotImplementedError, RuntimeError):
+                prev = signal.getsignal(sig)
+                previous_signal_handlers[sig] = prev
+
+                def _on_signal(_signum: int, _frame: Any, *, _prev: Any = prev) -> None:
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(effective_stop.set)
+                    if callable(_prev) and _signum == signal.SIGINT:
+                        _prev(_signum, _frame)
+
+                with contextlib.suppress(ValueError, OSError):
+                    signal.signal(sig, _on_signal)
+
     logger.info(
         "worker_started",
         worker_id=cfg.worker_id,
         max_concurrent_jobs=cfg.worker_max_concurrent_jobs,
     )
     last_maintenance = 0.0
+    consecutive_errors = 0
     try:
-        while stop_event is None or not stop_event.is_set():
+        while not effective_stop.is_set():
             now = time.monotonic()
             if (now - last_maintenance) >= cfg.worker_reaper_interval_seconds:
                 try:
@@ -753,16 +782,41 @@ async def run_worker_forever(
                     logger.exception("worker_maintenance_cycle_failed", worker_id=cfg.worker_id)
                 finally:
                     last_maintenance = time.monotonic()
-            processed = await worker.run_once(include_maintenance=False)
-            if processed == 0:
-                if stop_event is None:
-                    await asyncio.sleep(cfg.worker_poll_interval_seconds)
-                else:
-                    with contextlib.suppress(TimeoutError):
-                        await asyncio.wait_for(
-                            stop_event.wait(), timeout=cfg.worker_poll_interval_seconds
-                        )
+            try:
+                processed = await worker.run_once(include_maintenance=False)
+                consecutive_errors = 0
+            except Exception as exc:
+                consecutive_errors += 1
+                backoff = min(
+                    30.0,
+                    max(0.05, cfg.worker_poll_interval_seconds)
+                    * (2 ** min(consecutive_errors - 1, 4)),
+                )
+                logger.warning(
+                    "worker_loop_transient_error",
+                    worker_id=cfg.worker_id,
+                    error_type=type(exc).__name__,
+                    error=str(exc)[:500],
+                    consecutive_errors=consecutive_errors,
+                    backoff_seconds=backoff,
+                )
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(effective_stop.wait(), timeout=backoff)
+                continue
+
+            if processed == 0 and not effective_stop.is_set():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        effective_stop.wait(), timeout=cfg.worker_poll_interval_seconds
+                    )
     finally:
+        for sig in installed_loop_signals:
+            with contextlib.suppress(Exception):
+                loop.remove_signal_handler(sig)
+        for sig, prev in previous_signal_handlers.items():
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(sig, prev)
+        logger.info("worker_stopped", worker_id=cfg.worker_id)
         await engine.dispose()
 
 

@@ -8,6 +8,7 @@ import { z } from "zod";
 import { useEffect, useRef, useState } from "react";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
+import { markTabSessionActive } from "@/lib/tab-session";
 import type { AuthResponse } from "@/types/api";
 import { LoginTransitionOverlay } from "@/components/brand/login-transition-overlay";
 import {
@@ -84,6 +85,7 @@ export default function LoginPage() {
         method: "POST",
         body: JSON.stringify(values),
       });
+      markTabSessionActive();
       setActiveOrgId(data.active_organization_id);
       setTransitioning(true);
       await new Promise<void>((resolve) => {

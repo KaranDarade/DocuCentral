@@ -302,7 +302,7 @@ export default function WorkflowsPage() {
       )}
 
       <div className="grid gap-6 lg:grid-cols-2">
-        <Card>
+        <Card className="min-w-0">
           <CardHeader>
             <CardTitle>Active &amp; Configured Rules</CardTitle>
           </CardHeader>
@@ -316,11 +316,11 @@ export default function WorkflowsPage() {
                   className="rounded border border-slate-200 p-3 text-sm space-y-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="truncate font-medium text-[#111827]">
+                    <div className="min-w-0 flex-1">
+                      <p className="break-words [overflow-wrap:anywhere] font-medium text-[#111827]">
                         {r.name}
                       </p>
-                      <p className="text-xs text-slate-500">
+                      <p className="break-words [overflow-wrap:anywhere] text-xs text-slate-500">
                         Trigger: <code>{r.trigger_event}</code>
                         {typeof r.condition_json?.document_type_slug ===
                           "string" &&
@@ -449,7 +449,7 @@ export default function WorkflowsPage() {
           </CardContent>
         </Card>
 
-        <Card>
+        <Card className="min-w-0">
           <CardHeader>
             <CardTitle>Recent Executions &amp; Webhooks</CardTitle>
           </CardHeader>
@@ -460,13 +460,13 @@ export default function WorkflowsPage() {
               execsQuery.data!.slice(0, 10).map((ex) => (
                 <div
                   key={ex.id}
-                  className="flex items-center justify-between border-b border-slate-100 pb-2 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2 text-xs"
                 >
-                  <div>
-                    <span className="font-medium text-[#111827]">
+                  <div className="min-w-0 flex-1">
+                    <span className="break-words font-medium text-[#111827]">
                       {ex.trigger_event}
                     </span>
-                    <p className="text-slate-500">
+                    <p className="break-words [overflow-wrap:anywhere] text-slate-500">
                       Actions: {ex.actions_taken.join(", ")}
                     </p>
                   </div>
