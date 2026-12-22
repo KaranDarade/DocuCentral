@@ -11,8 +11,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from botocore.config import Config as BotoConfig  # type: ignore[import-untyped]
+from botocore.exceptions import BotoCoreError, ClientError  # type: ignore[import-untyped]
+
 from app.core.config import Settings
-from app.core.exceptions import BadRequestError, NotFoundError, PayloadTooLargeError
+from app.core.exceptions import (
+    AppError,
+    BadRequestError,
+    NotFoundError,
+    PayloadTooLargeError,
+    ServiceUnavailableError,
+)
 
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 
@@ -63,6 +72,10 @@ class StorageBackend(Protocol):
     ) -> StoredObjectInfo: ...
 
     async def get_bytes(self, storage_key: str) -> bytes: ...
+
+    async def prepare_stream(
+        self, storage_key: str, *, chunk_size: int = 65536
+    ) -> AsyncIterator[bytes]: ...
 
     def open_stream(self, storage_key: str, *, chunk_size: int = 65536) -> AsyncIterator[bytes]: ...
 
@@ -160,22 +173,52 @@ class LocalStorageBackend:
             raise NotFoundError("Stored document content not found.")
         return await asyncio.to_thread(path.read_bytes)
 
-    async def open_stream(
+    async def prepare_stream(
         self, storage_key: str, *, chunk_size: int = 65536
     ) -> AsyncIterator[bytes]:
         path = self._resolve_path(storage_key)
-        if not path.is_file():
-            raise NotFoundError("Stored document content not found.")
 
-        def _read_chunk(fh: Any) -> bytes:
-            return bytes(fh.read(chunk_size))
+        def _open_file() -> Any:
+            return path.open("rb")
 
-        with path.open("rb") as fh:
-            while True:
-                chunk = await asyncio.to_thread(_read_chunk, fh)
-                if not chunk:
-                    break
+        try:
+            fh = await asyncio.to_thread(_open_file)
+        except (FileNotFoundError, IsADirectoryError) as exc:
+            raise NotFoundError("Stored document content not found.") from exc
+        except OSError as exc:
+            raise ServiceUnavailableError(
+                "Document storage is temporarily unavailable.",
+                code="storage_unavailable",
+            ) from exc
+
+        def _read_chunk(handle: Any) -> bytes:
+            return bytes(handle.read(chunk_size))
+
+        async def _stream() -> AsyncIterator[bytes]:
+            try:
+                while True:
+                    chunk = await asyncio.to_thread(_read_chunk, fh)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(fh.close)
+
+        return _stream()
+
+    async def open_stream(
+        self, storage_key: str, *, chunk_size: int = 65536
+    ) -> AsyncIterator[bytes]:
+        stream = await self.prepare_stream(storage_key, chunk_size=chunk_size)
+        try:
+            async for chunk in stream:
                 yield chunk
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                with contextlib.suppress(Exception):
+                    await aclose()
 
     async def delete(self, storage_key: str) -> None:
         path = self._resolve_path(storage_key)
@@ -190,30 +233,69 @@ class LocalStorageBackend:
     ) -> AsyncIterator[StoredObjectInventoryEntry]:
         clean_prefix = prefix.strip("/")
 
-        def _collect() -> list[StoredObjectInventoryEntry]:
+        def _collect_dirs_and_files() -> list[StoredObjectInventoryEntry]:
             base = (
                 _win_long_path(self.root / clean_prefix)
                 if clean_prefix
                 else _win_long_path(self.root)
             )
-            if not base.exists():
+            if not base.exists() or base.is_symlink():
                 return []
             entries: list[StoredObjectInventoryEntry] = []
-            for p in base.rglob("*"):
-                if not p.is_file() or p.name.startswith("."):
+            stack: list[Path] = [base]
+            resolved_root = _win_long_path(self.root)
+            while stack:
+                current = stack.pop()
+                try:
+                    with os.scandir(current) as it:
+                        dir_items = list(it)
+                except OSError:
                     continue
-                rel = p.relative_to(_win_long_path(self.root)).as_posix()
-                entries.append(
-                    StoredObjectInventoryEntry(storage_key=rel, size_bytes=p.stat().st_size)
-                )
+                for item in dir_items:
+                    if item.name.startswith("."):
+                        continue
+                    try:
+                        if item.is_symlink():
+                            continue
+                        if item.is_dir(follow_symlinks=False):
+                            stack.append(Path(item.path))
+                        elif item.is_file(follow_symlinks=False):
+                            p = Path(item.path)
+                            rel = p.relative_to(resolved_root).as_posix()
+                            stat_res = item.stat(follow_symlinks=False)
+                            entries.append(
+                                StoredObjectInventoryEntry(
+                                    storage_key=rel, size_bytes=stat_res.st_size
+                                )
+                            )
+                    except OSError:
+                        continue
             return entries
 
-        for entry in await asyncio.to_thread(_collect):
+        for entry in await asyncio.to_thread(_collect_dirs_and_files):
             yield entry
+
+
+def _map_s3_error(exc: Exception, *, default_message: str) -> AppError:
+    if isinstance(exc, AppError):
+        return exc
+    if isinstance(exc, KeyError):
+        return NotFoundError("Stored document content not found.")
+    if isinstance(exc, ClientError):
+        err_code = str(exc.response.get("Error", {}).get("Code", ""))
+        http_status = int(exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) or 0)
+        if err_code in {"NoSuchKey", "404", "NotFound"} or http_status == 404:
+            return NotFoundError("Stored document content not found.")
+        return ServiceUnavailableError(default_message, code="storage_unavailable")
+    if isinstance(exc, (BotoCoreError, TimeoutError, ConnectionError, OSError)):
+        return ServiceUnavailableError(default_message, code="storage_unavailable")
+    return ServiceUnavailableError(default_message, code="storage_unavailable")
 
 
 class S3StorageBackend:
     """S3-compatible object storage backend (AWS S3, MinIO, Cloudflare R2)."""
+
+    _DEFAULT_MULTIPART_PART_SIZE = 5 * 1024 * 1024  # 5 MiB S3 minimum part size
 
     def __init__(
         self,
@@ -224,8 +306,20 @@ class S3StorageBackend:
         access_key_id: str | None = None,
         secret_access_key: str | None = None,
         client: Any | None = None,
+        multipart_part_size_bytes: int = _DEFAULT_MULTIPART_PART_SIZE,
     ) -> None:
         self.bucket = bucket
+        self._part_size = max(1024, int(multipart_part_size_bytes))
+        self._boto_config = BotoConfig(
+            connect_timeout=5,
+            read_timeout=30,
+            retries={"max_attempts": 3, "mode": "standard"},
+        )
+        norm_endpoint = endpoint_url.strip() if endpoint_url and endpoint_url.strip() else None
+        norm_access = access_key_id.strip() if access_key_id and access_key_id.strip() else None
+        norm_secret = (
+            secret_access_key.strip() if secret_access_key and secret_access_key.strip() else None
+        )
         if client is not None:
             self._client = client
         else:
@@ -234,9 +328,10 @@ class S3StorageBackend:
             self._client = boto3.client(
                 "s3",
                 region_name=region,
-                endpoint_url=endpoint_url,
-                aws_access_key_id=access_key_id,
-                aws_secret_access_key=secret_access_key,
+                endpoint_url=norm_endpoint,
+                aws_access_key_id=norm_access,
+                aws_secret_access_key=norm_secret,
+                config=self._boto_config,
             )
 
     async def put_bytes(
@@ -246,7 +341,10 @@ class S3StorageBackend:
         extra: dict[str, Any] = {"Bucket": self.bucket, "Key": storage_key, "Body": data}
         if content_type:
             extra["ContentType"] = content_type
-        await asyncio.to_thread(self._client.put_object, **extra)
+        try:
+            await asyncio.to_thread(self._client.put_object, **extra)
+        except Exception as exc:
+            raise _map_s3_error(exc, default_message="Object storage upload failed.") from exc
         return StoredObjectInfo(
             size_bytes=len(data),
             sha256=hashlib.sha256(data).hexdigest(),
@@ -262,16 +360,103 @@ class S3StorageBackend:
         content_type: str | None = None,
     ) -> StoredObjectInfo:
         validate_storage_key(storage_key)
-        buf = bytearray()
-        async for chunk in chunks:
-            if not chunk:
-                continue
-            if len(buf) + len(chunk) > max_bytes:
-                raise PayloadTooLargeError(
-                    f"File exceeds maximum allowed size of {max_bytes} bytes."
+        hasher = hashlib.sha256()
+        total_bytes = 0
+        header = bytearray()
+        part_buf = bytearray()
+        upload_id: str | None = None
+        parts: list[dict[str, Any]] = []
+        part_number = 1
+
+        async def _flush_part() -> None:
+            nonlocal upload_id, part_number
+            if upload_id is None:
+                create_kwargs: dict[str, Any] = {"Bucket": self.bucket, "Key": storage_key}
+                if content_type:
+                    create_kwargs["ContentType"] = content_type
+                created = await asyncio.to_thread(
+                    self._client.create_multipart_upload, **create_kwargs
                 )
-            buf.extend(chunk)
-        return await self.put_bytes(storage_key, bytes(buf), content_type=content_type)
+                upload_id = str(created["UploadId"])
+            part_bytes = bytes(part_buf)
+            part_buf.clear()
+            resp = await asyncio.to_thread(
+                self._client.upload_part,
+                Bucket=self.bucket,
+                Key=storage_key,
+                UploadId=upload_id,
+                PartNumber=part_number,
+                Body=part_bytes,
+            )
+            parts.append({"PartNumber": part_number, "ETag": resp["ETag"]})
+            part_number += 1
+
+        try:
+            async for chunk in chunks:
+                if not chunk:
+                    continue
+                offset = 0
+                chunk_len = len(chunk)
+                while offset < chunk_len:
+                    space = self._part_size - len(part_buf)
+                    piece = chunk[offset : offset + space]
+                    offset += len(piece)
+                    total_bytes += len(piece)
+                    if total_bytes > max_bytes:
+                        raise PayloadTooLargeError(
+                            f"File exceeds maximum allowed size of {max_bytes} bytes."
+                        )
+                    hasher.update(piece)
+                    if len(header) < 8192:
+                        need = 8192 - len(header)
+                        header.extend(piece[:need])
+                    part_buf.extend(piece)
+                    if len(part_buf) >= self._part_size:
+                        await _flush_part()
+
+            if upload_id is None:
+                single_body = bytes(part_buf)
+                part_buf.clear()
+                extra: dict[str, Any] = {
+                    "Bucket": self.bucket,
+                    "Key": storage_key,
+                    "Body": single_body,
+                }
+                if content_type:
+                    extra["ContentType"] = content_type
+                await asyncio.to_thread(self._client.put_object, **extra)
+            else:
+                if part_buf:
+                    await _flush_part()
+                await asyncio.to_thread(
+                    self._client.complete_multipart_upload,
+                    Bucket=self.bucket,
+                    Key=storage_key,
+                    UploadId=upload_id,
+                    MultipartUpload={"Parts": parts},
+                )
+        except Exception as exc:
+            if upload_id is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(
+                        self._client.abort_multipart_upload,
+                        Bucket=self.bucket,
+                        Key=storage_key,
+                        UploadId=upload_id,
+                    )
+            if isinstance(exc, (PayloadTooLargeError, BadRequestError, ServiceUnavailableError)):
+                raise
+            if isinstance(
+                exc, (ClientError, BotoCoreError, TimeoutError, ConnectionError, OSError)
+            ):
+                raise _map_s3_error(exc, default_message="Object storage upload failed.") from exc
+            raise
+
+        return StoredObjectInfo(
+            size_bytes=total_bytes,
+            sha256=hasher.hexdigest(),
+            header_bytes=bytes(header),
+        )
 
     async def get_bytes(self, storage_key: str) -> bytes:
         validate_storage_key(storage_key)
@@ -279,11 +464,20 @@ class S3StorageBackend:
             obj = await asyncio.to_thread(
                 self._client.get_object, Bucket=self.bucket, Key=storage_key
             )
-            return bytes(await asyncio.to_thread(obj["Body"].read))
+            body = obj.get("Body")
+            if body is None:
+                raise NotFoundError("Stored document content not found.")
+            try:
+                return bytes(await asyncio.to_thread(body.read))
+            finally:
+                close_fn = getattr(body, "close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn()
         except Exception as exc:
-            raise NotFoundError("Stored document content not found.") from exc
+            raise _map_s3_error(exc, default_message="Object storage read failed.") from exc
 
-    async def open_stream(
+    async def prepare_stream(
         self, storage_key: str, *, chunk_size: int = 65536
     ) -> AsyncIterator[bytes]:
         validate_storage_key(storage_key)
@@ -292,7 +486,7 @@ class S3StorageBackend:
                 self._client.get_object, Bucket=self.bucket, Key=storage_key
             )
         except Exception as exc:
-            raise NotFoundError("Stored document content not found.") from exc
+            raise _map_s3_error(exc, default_message="Object storage stream failed.") from exc
 
         body = obj.get("Body")
         if body is None:
@@ -300,48 +494,71 @@ class S3StorageBackend:
 
         iter_chunks_fn = getattr(body, "iter_chunks", None)
         read_fn = getattr(body, "read", None)
-        chunk_iter: Iterator[bytes] | None = (
-            iter_chunks_fn(chunk_size=chunk_size) if callable(iter_chunks_fn) else None
-        )
-        read_supports_size = True
-        full_buffer_emitted = False
-
-        try:
-            while True:
-                if chunk_iter is not None:
-                    chunk = await asyncio.to_thread(next, chunk_iter, b"")
-                    if not chunk:
-                        break
-                    yield bytes(chunk)
-                elif callable(read_fn):
-                    if read_supports_size:
-                        try:
-                            chunk = await asyncio.to_thread(read_fn, chunk_size)
-                        except TypeError:
-                            read_supports_size = False
-                            continue
-                        if not chunk:
-                            break
-                        yield bytes(chunk)
-                    else:
-                        if full_buffer_emitted:
-                            break
-                        full_bytes = bytes(await asyncio.to_thread(read_fn))
-                        full_buffer_emitted = True
-                        for idx in range(0, len(full_bytes), chunk_size):
-                            yield full_bytes[idx : idx + chunk_size]
-                else:
-                    raise NotFoundError("Stored document stream body is unreadable.")
-        finally:
-            if chunk_iter is not None:
-                iter_close = getattr(chunk_iter, "close", None)
-                if callable(iter_close):
-                    with contextlib.suppress(Exception):
-                        iter_close()
+        if not callable(iter_chunks_fn) and not callable(read_fn):
             close_fn = getattr(body, "close", None)
             if callable(close_fn):
                 with contextlib.suppress(Exception):
                     close_fn()
+            raise ServiceUnavailableError(
+                "Stored document stream body is unreadable.", code="storage_unavailable"
+            )
+
+        chunk_iter: Iterator[bytes] | None = (
+            iter_chunks_fn(chunk_size=chunk_size) if callable(iter_chunks_fn) else None
+        )
+
+        async def _stream() -> AsyncIterator[bytes]:
+            read_supports_size = True
+            full_buffer_emitted = False
+            try:
+                while True:
+                    if chunk_iter is not None:
+                        chunk = await asyncio.to_thread(next, chunk_iter, b"")
+                        if not chunk:
+                            break
+                        yield bytes(chunk)
+                    elif callable(read_fn):
+                        if read_supports_size:
+                            try:
+                                chunk = await asyncio.to_thread(read_fn, chunk_size)
+                            except TypeError:
+                                read_supports_size = False
+                                continue
+                            if not chunk:
+                                break
+                            yield bytes(chunk)
+                        else:
+                            if full_buffer_emitted:
+                                break
+                            full_bytes = bytes(await asyncio.to_thread(read_fn))
+                            full_buffer_emitted = True
+                            for idx in range(0, len(full_bytes), chunk_size):
+                                yield full_bytes[idx : idx + chunk_size]
+            finally:
+                if chunk_iter is not None:
+                    iter_close = getattr(chunk_iter, "close", None)
+                    if callable(iter_close):
+                        with contextlib.suppress(Exception):
+                            iter_close()
+                close_fn = getattr(body, "close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn()
+
+        return _stream()
+
+    async def open_stream(
+        self, storage_key: str, *, chunk_size: int = 65536
+    ) -> AsyncIterator[bytes]:
+        stream = await self.prepare_stream(storage_key, chunk_size=chunk_size)
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                with contextlib.suppress(Exception):
+                    await aclose()
 
     async def delete(self, storage_key: str) -> None:
         validate_storage_key(storage_key)

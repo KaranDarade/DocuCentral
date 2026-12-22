@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
@@ -24,6 +24,12 @@ import {
 } from "lucide-react";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
+import {
+  clearTabSession,
+  ensureTabSessionActive,
+  isTabSessionMarked,
+  subscribeTabSession,
+} from "@/lib/tab-session";
 import type {
   AuthResponse,
   NotificationListResponse,
@@ -60,33 +66,94 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
   const [creatingOrg, setCreatingOrg] = useState(false);
   const [newOrgName, setNewOrgName] = useState("");
   const [orgError, setOrgError] = useState<string | null>(null);
+  const [tabVerified, setTabVerified] = useState<boolean>(() =>
+    isTabSessionMarked(),
+  );
+  const routerRef = useRef(router);
+  routerRef.current = router;
+  const redirectedRef = useRef(false);
+
+  useEffect(() => {
+    const redirectToLogin = () => {
+      if (redirectedRef.current) return;
+      redirectedRef.current = true;
+      if (useOrgStore.getState().activeOrgId !== null) {
+        setActiveOrgId(null);
+      }
+      routerRef.current.replace("/login");
+    };
+
+    const unsubscribe = subscribeTabSession(() => {
+      setTabVerified(false);
+      redirectToLogin();
+    });
+
+    if (tabVerified) {
+      return unsubscribe;
+    }
+
+    let cancelled = false;
+    (async () => {
+      const status = await ensureTabSessionActive();
+      if (cancelled) return;
+      if (status === "active" || status === "uncertain") {
+        setTabVerified(true);
+        return;
+      }
+      try {
+        await fetch("/api/v1/auth/logout", {
+          method: "POST",
+          credentials: "include",
+          headers: { "X-Requested-With": "XMLHttpRequest" },
+        });
+      } catch {
+        // Ignore backend/network errors while forcing re-authentication.
+      }
+      if (!cancelled) {
+        redirectToLogin();
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [tabVerified, setActiveOrgId]);
 
   const authQuery = useQuery({
     queryKey: ["auth", "me"],
     queryFn: () => apiFetch<AuthResponse>("/api/v1/auth/me"),
+    enabled: tabVerified,
+    retry: false,
   });
 
   const orgsQuery = useQuery({
     queryKey: ["organizations"],
     queryFn: () => apiFetch<OrganizationResponse[]>("/api/v1/organizations"),
-    enabled: authQuery.isSuccess,
+    enabled: tabVerified && authQuery.isSuccess,
   });
 
   const notifQuery = useQuery({
     queryKey: ["org", "notifications", activeOrgId],
     queryFn: () =>
       apiFetch<NotificationListResponse>("/api/v1/notifications?limit=10"),
-    enabled: Boolean(activeOrgId) && orgsQuery.isSuccess,
+    enabled: tabVerified && Boolean(activeOrgId) && orgsQuery.isSuccess,
   });
 
   useEffect(() => {
-    if (authQuery.isError) {
-      const err = authQuery.error;
-      if (err instanceof ApiError && err.status === 401) {
-        router.replace("/login");
-      }
+    if (!authQuery.isError || redirectedRef.current) return;
+    const isUnauthenticated =
+      authQuery.error instanceof ApiError && authQuery.error.status === 401;
+    if (!isUnauthenticated) {
+      return;
     }
-  }, [authQuery.isError, authQuery.error, router]);
+    redirectedRef.current = true;
+    clearTabSession({ broadcast: false });
+    if (useOrgStore.getState().activeOrgId !== null) {
+      setActiveOrgId(null);
+    }
+    routerRef.current.replace("/login");
+  }, [authQuery.isError, authQuery.error, setActiveOrgId]);
 
   useEffect(() => {
     if (!authQuery.data || !orgsQuery.isSuccess) return;
@@ -165,14 +232,18 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
   async function handleLogout() {
     try {
       await apiFetch("/api/v1/auth/logout", { method: "POST" });
+    } catch {
+      // Clear local session state even if server logout fails.
     } finally {
+      clearTabSession();
+      setTabVerified(false);
       setActiveOrgId(null);
       queryClient.clear();
       router.replace("/login");
     }
   }
 
-  if (authQuery.isLoading) {
+  if (!tabVerified || authQuery.isLoading) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC]">
         <div className="space-y-2 text-center">
@@ -188,10 +259,34 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
       authQuery.error instanceof ApiError && authQuery.error.status === 401;
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#F8FAFC] p-4">
-        <Alert variant={isUnauthenticated ? "info" : "error"}>
-          {isUnauthenticated
-            ? "Session ended. Redirecting to sign in..."
-            : "Unable to verify session. Redirecting to sign in..."}
+        <Alert
+          variant={isUnauthenticated ? "info" : "error"}
+          className="flex max-w-md flex-wrap items-center justify-between gap-3"
+        >
+          <span>
+            {isUnauthenticated
+              ? "Session ended. Redirecting to sign in..."
+              : "Unable to verify session. Backend may be temporarily unavailable."}
+          </span>
+          <div className="flex items-center gap-2">
+            {!isUnauthenticated && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={authQuery.isFetching}
+                onClick={() => void authQuery.refetch()}
+              >
+                {authQuery.isFetching ? "Retrying..." : "Retry"}
+              </Button>
+            )}
+            <Link
+              href="/login"
+              className="text-sm font-medium underline underline-offset-2"
+            >
+              Go to sign in
+            </Link>
+          </div>
         </Alert>
       </div>
     );
@@ -219,7 +314,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
           />
           <button
             type="button"
-            className="rounded p-1 text-slate-500 hover:bg-slate-100 lg:hidden"
+            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 lg:hidden"
             aria-label="Close navigation"
             onClick={() => setMobileNavOpen(false)}
           >
@@ -303,27 +398,27 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
             className="fixed inset-0 bg-[#111827]/40"
             onClick={() => setMobileNavOpen(false)}
           />
-          <aside className="relative z-10 w-64 border-r border-slate-200 bg-white">
+          <aside className="relative z-10 flex h-full w-64 max-w-[85vw] flex-col overflow-y-auto border-r border-slate-200 bg-white">
             {sidebarContent}
           </aside>
         </div>
       )}
 
       <div className="flex flex-1 flex-col min-w-0">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
+        <header className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 py-2.5 sm:gap-3 sm:px-6 sm:py-3">
+          <div className="flex min-w-[260px] flex-1 items-center gap-2 sm:min-w-0 sm:gap-3">
             <button
               type="button"
-              className="rounded p-1.5 text-slate-600 hover:bg-slate-100 lg:hidden"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100 lg:hidden"
               aria-label="Open navigation"
               onClick={() => setMobileNavOpen(true)}
             >
               <Menu className="h-5 w-5" />
             </button>
 
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
               <Building2
-                className="h-4 w-4 text-slate-500"
+                className="h-4 w-4 shrink-0 text-slate-500"
                 aria-hidden="true"
               />
               <label htmlFor="org-switcher" className="sr-only">
@@ -336,7 +431,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
                   if (e.target.value) handleSwitchOrg(e.target.value);
                 }}
                 disabled={orgsQuery.isLoading || orgs.length === 0}
-                className="h-9 max-w-[200px] truncate rounded-md border border-slate-300 bg-white px-2.5 text-sm font-medium text-[#111827] focus:outline-none focus:ring-2 focus:ring-[#0F766E] sm:max-w-xs"
+                className="h-9 min-w-[120px] w-full flex-1 truncate rounded-md border border-slate-300 bg-white px-2.5 text-sm font-medium text-[#111827] focus:outline-none focus:ring-2 focus:ring-[#0F766E] sm:w-auto sm:flex-initial sm:max-w-xs"
               >
                 {orgsQuery.isLoading ? (
                   <option value="">Loading organizations...</option>
@@ -351,14 +446,14 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
                 )}
               </select>
               {currentOrg?.role && (
-                <Badge variant="secondary" className="capitalize">
+                <Badge variant="secondary" className="shrink-0 capitalize">
                   {currentOrg.role}
                 </Badge>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2 sm:ml-0">
             <Link
               href="/notifications"
               aria-label="Notifications inbox"
@@ -419,7 +514,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        <main className="flex-1 min-w-0 overflow-x-hidden p-4 sm:p-6">
+        <main className="flex-1 min-w-0 p-3 sm:p-6">
           {orgsQuery.isError ? (
             <Alert variant="error">
               <div className="flex flex-wrap items-center justify-between gap-2">

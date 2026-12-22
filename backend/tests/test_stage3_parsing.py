@@ -13,6 +13,7 @@ from pptx import Presentation
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.database import set_tenant_context
 from app.core.exceptions import UnsupportedMediaTypeError
 from app.parsing.pipeline import parse_document_bytes
 from app.parsing.worker_handler import handle_parse_document
@@ -193,3 +194,173 @@ def test_parse_ooxml_rejects_archive_bomb_and_traversal() -> None:
             trav.getvalue(),
             enable_ocr=False,
         )
+
+
+async def test_corrupt_pdf_enters_dead_letter_after_one_attempt(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+    worker_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Corrupt PDFs fail deterministically via NonRetryableJobError in 1 attempt."""
+    await client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "corrupt-pdf@example.com",
+            "full_name": "Corrupt PDF",
+            "password": "Password123!",
+        },
+    )
+    org_id = (await client.post("/api/v1/organizations", json={"name": "Corrupt PDF Org"})).json()[
+        "id"
+    ]
+
+    up = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": org_id},
+        files={"file": ("corrupt.pdf", b"%PDF-1.4\n%%not-a-valid-pdf-stream", "application/pdf")},
+    )
+    assert up.status_code == 201
+    doc_id = up.json()["id"]
+
+    storage = LocalStorageBackend(get_test_settings().local_storage_dir)
+    worker = JobWorker(
+        worker_session_factory,
+        worker_id="corrupt-pdf-worker",
+        handlers={
+            "parse_document": lambda j: handle_parse_document(
+                j,
+                session_factory=worker_session_factory,
+                storage=storage,
+                enable_ocr=False,
+            )
+        },
+    )
+    assert await worker.run_once(include_maintenance=False) == 1
+
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, uuid.UUID(org_id))
+        job_row = (
+            await db.execute(
+                text(
+                    "SELECT status::text, attempts, max_attempts FROM public.processing_jobs "
+                    "WHERE document_id = :d AND job_type = 'parse_document'"
+                ),
+                {"d": doc_id},
+            )
+        ).one()
+        assert job_row == ("dead", 1, 5)
+        doc_row = (
+            await db.execute(
+                text("SELECT status::text, last_error FROM public.documents WHERE id = :d"),
+                {"d": doc_id},
+            )
+        ).one()
+        assert doc_row[0] == "failed"
+        assert doc_row[1] is not None
+
+
+def test_pdf_page_limit_extracted_chars_cap_and_image_pixel_tiff_bounds() -> None:
+    """Parser rejects PDF page and image pixel/frame limits while supporting multi-frame TIFF."""
+    from pypdf import PdfWriter
+
+    # 1. PDF exceeding max_pdf_pages is rejected permanently
+    writer = PdfWriter()
+    for _ in range(3):
+        writer.add_blank_page(width=200, height=200)
+    pdf_buf = io.BytesIO()
+    writer.write(pdf_buf)
+    with pytest.raises(UnsupportedMediaTypeError, match="page count"):
+        parse_document_bytes(
+            "application/pdf",
+            pdf_buf.getvalue(),
+            enable_ocr=False,
+            max_pdf_pages=2,
+        )
+
+    # 2. Maximum extracted characters bound truncates large text cleanly
+    parsed_txt = parse_document_bytes(
+        "text/plain",
+        b"A" * 5000,
+        enable_ocr=False,
+        max_extracted_chars=500,
+    )
+    assert parsed_txt.total_chars <= 500
+
+    # 3. Image exceeding pixel bound rejects before OCR
+    big_img = Image.new("RGB", (400, 400), color="white")
+    img_buf = io.BytesIO()
+    big_img.save(img_buf, format="PNG")
+    with pytest.raises(UnsupportedMediaTypeError, match="exceed"):
+        parse_document_bytes(
+            "image/png",
+            img_buf.getvalue(),
+            ocr_engine=_StubOCR(),
+            enable_ocr=True,
+            max_image_pixels=10_000,
+        )
+
+    # 4. Multi-frame TIFF extracts bounded frames cleanly and rejects frame counts > limit
+    f1 = Image.new("RGB", (100, 100), color="white")
+    f2 = Image.new("RGB", (100, 100), color="gray")
+    f3 = Image.new("RGB", (100, 100), color="black")
+    tiff_buf = io.BytesIO()
+    f1.save(tiff_buf, format="TIFF", save_all=True, append_images=[f2, f3])
+    parsed_tiff = parse_document_bytes(
+        "image/tiff",
+        tiff_buf.getvalue(),
+        ocr_engine=_StubOCR(),
+        enable_ocr=True,
+        max_tiff_frames=5,
+    )
+    assert len(parsed_tiff.pages) == 3
+    assert all("INVOICE #9912" in p.text for p in parsed_tiff.pages)
+
+    with pytest.raises(UnsupportedMediaTypeError, match="frame count"):
+        parse_document_bytes(
+            "image/tiff",
+            tiff_buf.getvalue(),
+            ocr_engine=_StubOCR(),
+            enable_ocr=False,
+            max_tiff_frames=2,
+        )
+
+
+def test_oversized_pdf_page_rejected_before_pdfium_render(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized PDF pages fail PermanentParseError before pg.render() allocates a bitmap."""
+    from typing import Any
+
+    import pypdfium2 as pdfium  # type: ignore[import-untyped]
+    from pypdf import PdfWriter
+
+    from app.parsing.pipeline import PermanentParseError
+
+    writer = PdfWriter()
+    # Page with zero selectable text whose projected raster size exceeds test bounds
+    writer.add_blank_page(width=2000, height=2000)
+    pdf_buf = io.BytesIO()
+    writer.write(pdf_buf)
+
+    render_called = False
+
+    def _forbidden_render(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal render_called
+        render_called = True
+        raise AssertionError("pg.render() should never be called on oversized page")
+
+    monkeypatch.setattr(pdfium.PdfPage, "render", _forbidden_render)
+
+    with pytest.raises(PermanentParseError, match="exceed safe limit") as exc_info:
+        parse_document_bytes(
+            "application/pdf",
+            pdf_buf.getvalue(),
+            ocr_engine=_StubOCR(),
+            enable_ocr=True,
+            render_scale=1.5,
+            max_image_pixels=2_000_000,
+            max_image_dimension=2500,
+        )
+
+    assert exc_info.value.code == "image_limit_exceeded"
+    assert render_called is False

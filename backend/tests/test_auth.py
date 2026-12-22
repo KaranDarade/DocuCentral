@@ -60,12 +60,18 @@ async def test_register_login_me_logout_flow(client: AsyncClient) -> None:
     )
     assert bad_login.status_code == 401
 
-    # Valid login succeeds
+    # Valid login succeeds with a browser-session cookie (no persistent Max-Age/Expires)
     good_login = await client.post(
         "/api/v1/auth/login",
         json={"email": "priya@example.com", "password": "StrongPassword123!"},
     )
     assert good_login.status_code == 200
+    cookie_headers = [v for k, v in good_login.headers.multi_items() if k.lower() == "set-cookie"]
+    session_cookies = [h for h in cookie_headers if "docucentral_session=" in h]
+    assert len(session_cookies) == 1
+    assert "httponly" in session_cookies[0].lower()
+    assert "max-age=" not in session_cookies[0].lower()
+    assert "expires=" not in session_cookies[0].lower()
 
 
 async def test_session_idle_and_absolute_expiry(

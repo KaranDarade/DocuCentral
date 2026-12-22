@@ -125,7 +125,7 @@ export default function DocumentsPage() {
               onSubmit={handleUpload}
               className="flex flex-wrap items-end gap-3"
             >
-              <div className="min-w-[220px] flex-1 space-y-1.5">
+              <div className="w-full space-y-1.5 sm:min-w-[220px] sm:flex-1">
                 <Label htmlFor="doc-file">Document File</Label>
                 <Input
                   ref={fileInputRef}
@@ -135,7 +135,7 @@ export default function DocumentsPage() {
                   required
                 />
               </div>
-              <div className="min-w-[200px] flex-1 space-y-1.5">
+              <div className="w-full space-y-1.5 sm:min-w-[200px] sm:flex-1">
                 <Label htmlFor="doc-title">Title (optional)</Label>
                 <Input
                   id="doc-title"
@@ -159,8 +159,8 @@ export default function DocumentsPage() {
             <CardTitle>
               Repository ({docsQuery.data?.total ?? 0})
             </CardTitle>
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
+            <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+              <div className="relative w-full sm:w-56">
                 <Search
                   className="pointer-events-none absolute top-2.5 left-2.5 h-4 w-4 text-slate-400"
                   aria-hidden="true"
@@ -170,14 +170,14 @@ export default function DocumentsPage() {
                   placeholder="Search title or filename..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="h-9 w-56 pl-8"
+                  className="h-9 w-full pl-8"
                 />
               </div>
               <select
                 aria-label="Filter by status"
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
-                className="h-9 rounded-md border border-slate-300 bg-white px-2.5 text-sm"
+                className="h-9 w-full rounded-md border border-slate-300 bg-white px-2.5 text-sm sm:w-auto"
               >
                 <option value="">All statuses</option>
                 <option value="uploaded">Uploaded</option>

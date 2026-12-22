@@ -120,13 +120,36 @@ class JobRepository:
 
     @staticmethod
     async def get_job(
-        session: AsyncSession, *, organization_id: UUID, job_id: int
+        session: AsyncSession,
+        *,
+        organization_id: UUID,
+        job_id: int,
+        for_update: bool = False,
     ) -> ProcessingJob | None:
         stmt = select(ProcessingJob).where(
             ProcessingJob.organization_id == organization_id,
             ProcessingJob.id == job_id,
         )
+        if for_update:
+            stmt = stmt.with_for_update()
         return (await session.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    async def update_idempotency_status(
+        session: AsyncSession,
+        *,
+        organization_id: UUID,
+        idempotency_key: str,
+        status_snapshot: str,
+    ) -> None:
+        await session.execute(
+            update(JobIdempotencyKey)
+            .where(
+                JobIdempotencyKey.organization_id == organization_id,
+                JobIdempotencyKey.idempotency_key == idempotency_key,
+            )
+            .values(status_snapshot=status_snapshot)
+        )
 
     @staticmethod
     async def get_health(session: AsyncSession, organization_id: UUID) -> dict[str, int]:

@@ -248,7 +248,7 @@ export default function TeamPage() {
                 onSubmit={handleSendInvite}
                 className="flex flex-wrap items-end gap-3"
               >
-                <div className="min-w-[200px] flex-1 space-y-1.5">
+                <div className="w-full space-y-1.5 sm:w-auto sm:min-w-[200px] sm:flex-1">
                   <Label htmlFor="send-invite-email">Invitee Email</Label>
                   <Input
                     id="send-invite-email"
@@ -259,13 +259,13 @@ export default function TeamPage() {
                     onChange={(e) => setInviteEmail(e.target.value)}
                   />
                 </div>
-                <div className="space-y-1.5">
+                <div className="w-full space-y-1.5 sm:w-auto">
                   <Label htmlFor="send-invite-role">Role</Label>
                   <select
                     id="send-invite-role"
                     value={inviteRole}
                     onChange={(e) => setInviteRole(e.target.value as OrgRole)}
-                    className="h-10 rounded-md border border-slate-300 bg-white px-3 text-sm"
+                    className="h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm sm:w-auto"
                   >
                     <option value="admin">Admin</option>
                     <option value="reviewer">Reviewer</option>
@@ -289,7 +289,7 @@ export default function TeamPage() {
                 onSubmit={handleAddMember}
                 className="flex flex-wrap items-end gap-3"
               >
-                <div className="min-w-[200px] flex-1 space-y-1.5">
+                <div className="w-full space-y-1.5 sm:w-auto sm:min-w-[200px] sm:flex-1">
                   <Label htmlFor="invite-email">User Email</Label>
                   <Input
                     id="invite-email"
@@ -300,13 +300,13 @@ export default function TeamPage() {
                     onChange={(e) => setEmail(e.target.value)}
                   />
                 </div>
-                <div className="space-y-1.5">
+                <div className="w-full space-y-1.5 sm:w-auto">
                   <Label htmlFor="invite-role">Role</Label>
                   <select
                     id="invite-role"
                     value={role}
                     onChange={(e) => setRole(e.target.value as OrgRole)}
-                    className="h-10 rounded-md border border-slate-300 bg-white px-3 text-sm"
+                    className="h-10 w-full rounded-md border border-slate-300 bg-white px-3 text-sm sm:w-auto"
                   >
                     <option value="admin">Admin</option>
                     <option value="reviewer">Reviewer</option>
@@ -421,13 +421,13 @@ export default function TeamPage() {
                   key={m.id}
                   className="flex flex-wrap items-center justify-between gap-3 py-3"
                 >
-                  <div>
-                    <p className="text-sm font-medium text-[#111827]">
+                  <div className="min-w-0 flex-1">
+                    <p className="break-words text-sm font-medium text-[#111827]">
                       {m.full_name}
                     </p>
-                    <p className="text-xs text-slate-500">{m.email}</p>
+                    <p className="break-all text-xs text-slate-500">{m.email}</p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {isAdmin ? (
                       <>
                         <select

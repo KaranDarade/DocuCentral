@@ -1,6 +1,7 @@
 """Pydantic schemas for document ingestion and inspection."""
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -63,7 +64,9 @@ class DocumentUpdateRequest(BaseModel):
 
 
 class DocumentReprocessRequest(BaseModel):
-    job_type: str = Field(default="parse_document", pattern=r"^[a-z0-9_]+$")
+    model_config = ConfigDict(extra="forbid")
+
+    job_type: Literal["parse_document", "classify_extract", "index_document"] = "parse_document"
 
 
 class DocumentListResponse(BaseModel):

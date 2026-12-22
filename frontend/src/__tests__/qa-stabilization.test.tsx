@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import DashboardLayout from "@/app/(dashboard)/layout";
 import OverviewPage from "@/app/(dashboard)/overview/page";
 import DocumentsPage from "@/app/(dashboard)/documents/page";
@@ -13,6 +13,7 @@ import WorkflowsPage from "@/app/(dashboard)/workflows/page";
 import SettingsPage from "@/app/(dashboard)/settings/page";
 import { DocumentFilePreview } from "@/components/documents/document-file-preview";
 import { useOrgStore } from "@/lib/stores/org-store";
+import { clearTabSession, markTabSessionActive } from "@/lib/tab-session";
 
 const replaceMock = vi.fn();
 const pushMock = vi.fn();
@@ -33,9 +34,14 @@ function renderWithQuery(ui: React.ReactNode) {
 }
 
 describe("QA Stabilization & A11y Regressions", () => {
+  beforeEach(() => {
+    markTabSessionActive();
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
     replaceMock.mockReset();
+    clearTabSession({ broadcast: false });
     useOrgStore.getState().setActiveOrgId(null);
   });
 
@@ -946,6 +952,7 @@ describe("QA Stabilization & A11y Regressions", () => {
       }),
     );
 
+    markTabSessionActive();
     renderWithQuery(
       <DashboardLayout>
         <div>Body</div>

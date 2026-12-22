@@ -43,7 +43,7 @@ async def jobs_health(
 @router.post("", response_model=EnqueueResultResponse, status_code=status.HTTP_202_ACCEPTED)
 async def enqueue_job(
     payload: EnqueueJobRequest,
-    ctx: OrgContext = Depends(require_permission(Permission.DOCUMENTS_WRITE)),
+    ctx: OrgContext = Depends(require_permission(Permission.JOBS_REPROCESS)),
     db: AsyncSession = Depends(get_db),
 ) -> EnqueueResultResponse:
     created, idem_key, status_snap, job = await JobService.enqueue(
@@ -53,8 +53,6 @@ async def enqueue_job(
         document_id=payload.document_id,
         document_ver=payload.document_ver,
         job_type=payload.job_type,
-        content_sha256=payload.content_sha256,
-        payload=payload.payload,
         priority=payload.priority,
     )
     await db.commit()
@@ -85,7 +83,11 @@ async def replay_dead_job(
     db: AsyncSession = Depends(get_db),
 ) -> JobResponse:
     job = await JobService.replay_dead_job(
-        db, organization_id=ctx.organization.id, actor=ctx.user, job_id=job_id
+        db,
+        organization_id=ctx.organization.id,
+        actor=ctx.user,
+        actor_role=ctx.membership.role,
+        job_id=job_id,
     )
     await db.commit()
     return JobResponse.model_validate(job)

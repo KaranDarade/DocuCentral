@@ -248,10 +248,10 @@ export function AuditEventFeed({
   const rangeEnd = Math.min(offset + items.length, total);
 
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader className="space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
+          <div className="min-w-0">
             <CardTitle>{cardTitle}</CardTitle>
             <CardDescription>{cardDescription}</CardDescription>
           </div>
@@ -267,8 +267,8 @@ export function AuditEventFeed({
           )}
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-12">
-          <div className="relative sm:col-span-2 lg:col-span-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12">
+          <div className="relative min-w-0 sm:col-span-2 lg:col-span-4 xl:col-span-2">
             <Search className="pointer-events-none absolute top-2.5 left-2.5 h-4 w-4 text-slate-400" />
             <Input
               aria-label="Search events"
@@ -283,7 +283,7 @@ export function AuditEventFeed({
           </div>
 
           {!hideActorFilter && (
-            <div className="lg:col-span-2">
+            <div className="min-w-0 lg:col-span-4 xl:col-span-2">
               <Input
                 aria-label="Filter by actor"
                 placeholder="Actor name, email, or 'system'"
@@ -296,7 +296,13 @@ export function AuditEventFeed({
             </div>
           )}
 
-          <div className={hideActorFilter ? "lg:col-span-3" : "lg:col-span-2"}>
+          <div
+            className={
+              hideActorFilter
+                ? "min-w-0 lg:col-span-4 xl:col-span-3"
+                : "min-w-0 lg:col-span-4 xl:col-span-2"
+            }
+          >
             <select
               aria-label="Filter by action"
               value={actionFilter}
@@ -314,7 +320,13 @@ export function AuditEventFeed({
             </select>
           </div>
 
-          <div className={hideActorFilter ? "lg:col-span-3" : "lg:col-span-2"}>
+          <div
+            className={
+              hideActorFilter
+                ? "min-w-0 lg:col-span-4 xl:col-span-3"
+                : "min-w-0 lg:col-span-6 xl:col-span-2"
+            }
+          >
             <select
               aria-label="Filter by resource type"
               value={resourceFilter}
@@ -332,7 +344,7 @@ export function AuditEventFeed({
             </select>
           </div>
 
-          <div className="grid grid-cols-2 gap-2 sm:col-span-2 lg:col-span-2">
+          <div className="grid min-w-0 grid-cols-1 gap-2 sm:col-span-2 sm:grid-cols-2 lg:col-span-6 xl:col-span-4">
             <Input
               type="date"
               aria-label="From date"

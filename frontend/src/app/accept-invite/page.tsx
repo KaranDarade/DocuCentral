@@ -6,6 +6,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
+import { markTabSessionActive } from "@/lib/tab-session";
 import type { InvitePreviewResponse, MemberResponse } from "@/types/api";
 import {
   Card,
@@ -46,6 +47,7 @@ function AcceptInviteContent() {
         method: "POST",
         body: JSON.stringify({ token }),
       });
+      markTabSessionActive();
       if (previewQuery.data) {
         setActiveOrgId(previewQuery.data.organization_id);
       }
@@ -97,11 +99,11 @@ function AcceptInviteContent() {
           ) : (
             <>
               <div className="rounded-md border border-slate-200 bg-slate-50 p-3 text-sm space-y-1">
-                <p className="font-semibold text-[#111827]">
+                <p className="break-words font-semibold text-[#111827]">
                   {previewQuery.data.organization_name}
                 </p>
-                <p className="text-slate-600">
-                  Invited email: <strong>{previewQuery.data.email}</strong>
+                <p className="break-words text-slate-600">
+                  Invited email: <strong className="break-all">{previewQuery.data.email}</strong>
                 </p>
                 <div className="flex items-center gap-2 pt-1">
                   <span className="text-slate-600">Assigned role:</span>
@@ -120,7 +122,7 @@ function AcceptInviteContent() {
               >
                 {accepting ? "Accepting..." : "Accept Invitation"}
               </Button>
-              <div className="flex justify-between text-xs text-slate-500">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
                 <Link href="/login" className="hover:underline">
                   Sign in with invited account
                 </Link>

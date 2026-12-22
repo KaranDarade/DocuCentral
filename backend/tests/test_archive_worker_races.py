@@ -493,27 +493,27 @@ async def test_archive_cancellation_preserves_terminal_unrelated_and_other_docs(
         )
         await db.commit()
 
-    for jt, sha in (
-        ("index_document", "dead-sha"),
-        ("classify_extract", "pending-sha"),
-        ("noop", "noop-sha"),
-    ):
-        r = await client.post(
-            "/api/v1/jobs",
-            headers={"X-Organization-Id": org_a_id},
-            json={
-                "document_id": doc_a1_id,
-                "document_ver": 1,
-                "job_type": jt,
-                "content_sha256": sha,
-                "payload": {},
-            },
-        )
-        assert r.status_code == 202
+    from app.processing.repository import JobRepository
 
-    # Claimed running job on Doc A1 + pre-existing dead job
     async with admin_session_factory() as db:
         await set_tenant_context(db, uuid.UUID(org_a_id))
+        for jt, sha in (
+            ("index_document", "dead-sha"),
+            ("classify_extract", "pending-sha"),
+            ("noop", "noop-sha"),
+        ):
+            created, _, _, _ = await JobRepository.enqueue_idempotent(
+                db,
+                organization_id=uuid.UUID(org_a_id),
+                document_id=uuid.UUID(doc_a1_id),
+                document_ver=1,
+                job_type=jt,
+                content_sha256=sha,
+                payload={},
+            )
+            assert created is True
+
+        # Claimed running job on Doc A1 + pre-existing dead job
         await db.execute(
             text(
                 "UPDATE public.processing_jobs "
@@ -529,24 +529,20 @@ async def test_archive_cancellation_preserves_terminal_unrelated_and_other_docs(
             ),
             {"d": doc_a1_id},
         )
-        await db.commit()
 
-    # Enqueue a fresh claimed (running) index_document job for Doc A1
-    enq_run = await client.post(
-        "/api/v1/jobs",
-        headers={"X-Organization-Id": org_a_id},
-        json={
-            "document_id": doc_a1_id,
-            "document_ver": 1,
-            "job_type": "index_document",
-            "content_sha256": "running-sha",
-            "payload": {},
-        },
-    )
-    assert enq_run.status_code == 202
-    running_job_id = enq_run.json()["job"]["id"]
-    async with admin_session_factory() as db:
-        await set_tenant_context(db, uuid.UUID(org_a_id))
+        # Enqueue a fresh claimed (running) index_document job for Doc A1
+        created_run, _, _, run_job = await JobRepository.enqueue_idempotent(
+            db,
+            organization_id=uuid.UUID(org_a_id),
+            document_id=uuid.UUID(doc_a1_id),
+            document_ver=1,
+            job_type="index_document",
+            content_sha256="running-sha",
+            payload={},
+        )
+        assert created_run is True
+        assert run_job is not None
+        running_job_id = run_job.id
         await db.execute(
             text(
                 "UPDATE public.processing_jobs "
@@ -1714,3 +1710,229 @@ async def test_ordinary_handler_error_before_external_cancel_not_mislogged_as_cl
         for ev in logs
     )
     assert not any(ev.get("event") == "worker_handler_cleanup_failed" for ev in logs)
+
+
+async def test_reconcile_expired_upload_intents_races_with_upload_completion_and_org_lifecycle(
+    client: AsyncClient,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+    worker_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Upload-intent reconciliation preserves committed uploads and respects deactivation."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.auth.repository import AuthRepository
+    from app.organizations.service import OrganizationService
+    from app.processing.reaper import reconcile_expired_upload_intents, run_reaper_cycle
+
+    await client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "reconcile-race@example.com",
+            "full_name": "Reconcile Race",
+            "password": "Password123!",
+        },
+    )
+    org_res = await client.post("/api/v1/organizations", json={"name": "Reconcile Race Org"})
+    assert org_res.status_code == 201
+    org_data = org_res.json()
+    org_id = uuid.UUID(org_data["id"])
+
+    # 1. Completed upload whose document_version already exists must NOT have its blob deleted
+    up = await client.post(
+        "/api/v1/documents",
+        headers={"X-Organization-Id": str(org_id)},
+        files={"file": ("committed_doc.txt", b"Committed invoice body", "text/plain")},
+    )
+    assert up.status_code == 201
+    doc_id = uuid.UUID(up.json()["id"])
+
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, org_id)
+        ver_key = (
+            await db.execute(
+                text("SELECT storage_key FROM public.document_versions WHERE document_id = :d"),
+                {"d": doc_id},
+            )
+        ).scalar_one()
+        committed_intent_id = uuid.uuid4()
+        await db.execute(
+            text(
+                "INSERT INTO public.upload_intents "
+                "(intent_id, organization_id, document_id, storage_key, status, expires_at) "
+                "VALUES (:iid, :o, :d, :key, 'staging', :past)"
+            ),
+            {
+                "iid": str(committed_intent_id),
+                "o": str(org_id),
+                "d": str(doc_id),
+                "key": ver_key,
+                "past": datetime.now(UTC) - timedelta(minutes=10),
+            },
+        )
+        await db.commit()
+
+    deleted_keys: list[str] = []
+
+    async def _track_delete(key: str) -> None:
+        deleted_keys.append(key)
+
+    async with worker_session_factory() as wdb:
+        aborted = await reconcile_expired_upload_intents(
+            wdb, worker_id="reconciler-committed", delete_object=_track_delete
+        )
+    assert aborted == 0
+    assert deleted_keys == []
+
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, org_id)
+        st = (
+            await db.execute(
+                text("SELECT status::text FROM public.upload_intents WHERE intent_id = :iid"),
+                {"iid": str(committed_intent_id)},
+            )
+        ).scalar_one()
+        assert st == "committed"
+
+    # 2. Orphaned expired intent holds execution lease during delete_object so concurrent
+    #    deactivate_organization waits cleanly in drain, and a second already-deactivating org skips
+    orphan_intent_id = uuid.uuid4()
+    orphan_doc_id = uuid.uuid4()
+    orphan_key = f"orgs/{org_id}/docs/{orphan_doc_id}/v1/{orphan_intent_id}"
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, org_id)
+        await db.execute(
+            text(
+                "INSERT INTO public.upload_intents "
+                "(intent_id, organization_id, document_id, storage_key, status, expires_at) "
+                "VALUES (:iid, :o, :d, :key, 'staging', :past)"
+            ),
+            {
+                "iid": str(orphan_intent_id),
+                "o": str(org_id),
+                "d": str(orphan_doc_id),
+                "key": orphan_key,
+                "past": datetime.now(UTC) - timedelta(minutes=10),
+            },
+        )
+        await db.commit()
+
+    delete_entered = asyncio.Event()
+    allow_delete_finish = asyncio.Event()
+
+    async def _slow_delete(key: str) -> None:
+        deleted_keys.append(key)
+        delete_entered.set()
+        await allow_delete_finish.wait()
+
+    async with admin_session_factory() as db:
+        admin_user = await AuthRepository.get_user_by_email(db, "reconcile-race@example.com")
+        assert admin_user is not None
+
+    async def _run_reconcile() -> int:
+        async with worker_session_factory() as wdb:
+            return await reconcile_expired_upload_intents(
+                wdb, worker_id="reconciler-drain", lease_secs=120, delete_object=_slow_delete
+            )
+
+    rec_task = asyncio.create_task(_run_reconcile())
+    await asyncio.wait_for(delete_entered.wait(), timeout=5)
+
+    # Start org deactivation while delete_object is active; Drain must wait for execution lease!
+    deact_task = asyncio.create_task(
+        OrganizationService.deactivate_organization(
+            admin_session_factory,
+            org_id=org_id,
+            actor=admin_user,
+            confirm_name=org_data["name"],
+            confirm_slug=org_data["slug"],
+            current_password="Password123!",
+            reason="Reconcile drain barrier test",
+            drain_timeout_seconds=5.0,
+        )
+    )
+    # Wait briefly until org enters 'deactivating' while reconciler still holds execution lease
+    for _ in range(50):
+        async with admin_session_factory() as db:
+            row = (
+                await db.execute(
+                    text("SELECT lifecycle_status FROM public.organizations WHERE id = :o"),
+                    {"o": str(org_id)},
+                )
+            ).one()
+            if row[0] == "deactivating":
+                break
+        await asyncio.sleep(0.02)
+    assert not deact_task.done()
+
+    # Release delete_object -> reconciler commits 'aborted', drops lease, then deactivation finishes
+    allow_delete_finish.set()
+    rec_count, deact_org = await asyncio.gather(rec_task, deact_task)
+    assert rec_count == 1
+    assert deleted_keys == [orphan_key]
+    assert deact_org.lifecycle_status == "deactivated"
+
+    # 3. Expired intent in a deactivated org must NOT call delete_object and must stay safe
+    deact_intent_id = uuid.uuid4()
+    deact_key = f"orgs/{org_id}/docs/{uuid.uuid4()}/v1/{deact_intent_id}"
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, org_id)
+        await db.execute(
+            text(
+                "INSERT INTO public.upload_intents "
+                "(intent_id, organization_id, document_id, storage_key, status, expires_at) "
+                "VALUES (:iid, :o, :d, :key, 'staging', :past)"
+            ),
+            {
+                "iid": str(deact_intent_id),
+                "o": str(org_id),
+                "d": str(uuid.uuid4()),
+                "key": deact_key,
+                "past": datetime.now(UTC) - timedelta(minutes=10),
+            },
+        )
+        await db.commit()
+
+    deleted_keys.clear()
+    async with worker_session_factory() as wdb:
+        aborted_deact = await reconcile_expired_upload_intents(
+            wdb, worker_id="reconciler-deact", delete_object=_track_delete
+        )
+    assert aborted_deact == 0
+    assert deleted_keys == []
+
+    # 4. Reaper final-attempt pipeline dead sync never resurrects an already-archived document
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, org_id)
+        await db.execute(
+            text(
+                "UPDATE public.documents "
+                "SET status = 'archived'::public.document_status, deleted_at = pg_catalog.now() "
+                "WHERE id = :d"
+            ),
+            {"d": doc_id},
+        )
+        await db.execute(
+            text(
+                "UPDATE public.processing_jobs "
+                "SET status = 'running'::public.job_status, attempts = 5, max_attempts = 5, "
+                "locked_by = 'dead-w', lease_expires_at = pg_catalog.now() - interval '1 minute' "
+                "WHERE document_id = :d AND job_type = 'parse_document'"
+            ),
+            {"d": doc_id},
+        )
+        await db.commit()
+
+    async with worker_session_factory() as wdb:
+        reaped, _ = await run_reaper_cycle(wdb)
+        assert reaped == 1
+
+    async with admin_session_factory() as db:
+        await set_tenant_context(db, org_id)
+        doc_row = (
+            await db.execute(
+                text("SELECT status::text, deleted_at FROM public.documents WHERE id = :d"),
+                {"d": doc_id},
+            )
+        ).one()
+        assert doc_row[0] == "archived"
+        assert doc_row[1] is not None

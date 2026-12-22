@@ -157,13 +157,13 @@ export default function ReviewWorkspacePage() {
         <Card className="min-w-0 h-fit">
           <CardHeader>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
+              <div className="min-w-0">
                 <CardTitle>Document Evidence</CardTitle>
                 <CardDescription>
                   Original file preview and extracted page text side-by-side.
                 </CardDescription>
               </div>
-              <div className="flex gap-1.5" role="tablist" aria-label="Evidence view">
+              <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Evidence view">
                 <Button
                   type="button"
                   size="sm"
@@ -190,16 +190,16 @@ export default function ReviewWorkspacePage() {
                 title={ws.document.title}
                 mimeType={ws.document.mime_type}
                 originalFilename={ws.document.original_filename}
-                heightClassName="h-[580px]"
+                heightClassName="h-[52vh] min-h-[300px] sm:h-[580px]"
               />
             ) : (
-              <div className="max-h-[580px] space-y-4 overflow-y-auto">
+              <div className="max-h-[52vh] min-h-[260px] space-y-4 overflow-y-auto sm:max-h-[580px]">
                 {ws.pages.map((p) => (
                   <div key={p.id} className="space-y-1">
                     <p className="text-xs font-semibold text-slate-500">
                       Page {p.page_number}
                     </p>
-                    <pre className="whitespace-pre-wrap rounded bg-slate-50 p-3 text-xs text-slate-800">
+                    <pre className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded bg-slate-50 p-3 text-xs text-slate-800">
                       {p.extracted_text}
                     </pre>
                   </div>

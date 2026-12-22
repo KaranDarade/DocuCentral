@@ -164,7 +164,7 @@ async def download_document(
         await db.commit()
 
     storage = get_storage_backend(settings)
-    stream = storage.open_stream(storage_key)
+    stream = await storage.prepare_stream(storage_key)
 
     inline_allowed = inline and mime_type in {
         "application/pdf",
@@ -174,7 +174,7 @@ async def download_document(
         "text/plain",
     }
     disp = "inline" if inline_allowed else "attachment"
-    encoded_name = quote(original_filename)
+    encoded_name = quote(original_filename, safe="")
     headers = {
         "Content-Disposition": f"{disp}; filename*=UTF-8''{encoded_name}",
         "Content-Security-Policy": (

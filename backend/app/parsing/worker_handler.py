@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.audit.service import AuditService
 from app.core.database import set_tenant_context
+from app.core.exceptions import BadRequestError, NotFoundError, UnsupportedMediaTypeError
 from app.documents.models import DocumentPage, DocumentStatus
 from app.documents.repository import DocumentRepository
 from app.organizations.lifecycle import (
@@ -30,6 +31,7 @@ async def handle_parse_document(
     storage: StorageBackend,
     enable_ocr: bool = True,
     execution_lease_ttl_seconds: int = 180,
+    parse_timeout_seconds: float = 120.0,
 ) -> None:
     """Download document version bytes, parse pages/OCR, persist DocumentPage rows."""
     lease_id = None
@@ -71,13 +73,28 @@ async def handle_parse_document(
         await db.commit()
 
     try:
-        raw_bytes = await storage.get_bytes(storage_key)
-        parsed = await asyncio.to_thread(
-            parse_document_bytes,
-            mime_type,
-            raw_bytes,
-            enable_ocr=enable_ocr,
-        )
+        try:
+            raw_bytes = await storage.get_bytes(storage_key)
+        except (NotFoundError, BadRequestError) as exc:
+            raise NonRetryableJobError(str(exc)) from exc
+
+        try:
+            # Bounds worker wait; native libraries rely on structural page/pixel/OOXML limits.
+            parsed = await asyncio.wait_for(
+                asyncio.to_thread(
+                    parse_document_bytes,
+                    mime_type,
+                    raw_bytes,
+                    enable_ocr=enable_ocr,
+                ),
+                timeout=parse_timeout_seconds,
+            )
+        except UnsupportedMediaTypeError as exc:
+            raise NonRetryableJobError(str(exc)) from exc
+        except TimeoutError as exc:
+            raise NonRetryableJobError(
+                f"Document parsing timed out after {parse_timeout_seconds:.1f}s."
+            ) from exc
 
         async with session_factory() as db:
             await verify_org_active_for_commit(

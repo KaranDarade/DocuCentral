@@ -8,6 +8,7 @@ import { z } from "zod";
 import { useState } from "react";
 import { apiFetch, ApiError } from "@/lib/api-client";
 import { useOrgStore } from "@/lib/stores/org-store";
+import { markTabSessionActive } from "@/lib/tab-session";
 import type { AuthResponse } from "@/types/api";
 import {
   Card,
@@ -61,6 +62,7 @@ export default function RegisterPage() {
         method: "POST",
         body: JSON.stringify(values),
       });
+      markTabSessionActive();
       setActiveOrgId(data.active_organization_id);
       router.replace("/overview");
     } catch (err) {
