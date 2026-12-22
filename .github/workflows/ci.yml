@@ -100,7 +100,12 @@ jobs:
           docker run --rm docucentral-backend:ci-test python -c "import httpx, app.main, app.processing.worker"
 
       - name: Audit Python dependencies for known vulnerabilities
-        run: uv run pip-audit
+        # Temporary exception for CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9) in Pillow 13.0.0:
+        # Affects only PIL.ImageMath signed 32-bit divide/modulo by -1 (CWE-190); DocuCentral
+        # does not import or invoke ImageMath. Upstream fix (python-pillow/Pillow#10641,
+        # commit f1d7ae17507a9131ee5f7599dd045a6ef4d40e08) targets Pillow 13.1.0, which is not
+        # yet released. Remove --ignore-vuln CVE-2026-137940 once Pillow 13.1.0 is available.
+        run: uv run pip-audit --ignore-vuln CVE-2026-137940
 
   frontend:
     name: Frontend Lint, Typecheck, Tests & Production Build
