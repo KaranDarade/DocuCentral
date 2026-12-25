@@ -1248,3 +1248,181 @@ test("Phase 3 Stage 4 – AI Audit Assistant end-to-end integration, RBAC, priva
 
   expect(pageErrors).toEqual([]);
 });
+
+test("Security headers, CSP, API inline-preview passthrough, and PDF/image/outbox previews", async ({
+  page,
+}) => {
+  const cspViolations: Array<{
+    blockedURI: string;
+    violatedDirective: string;
+    effectiveDirective: string;
+  }> = [];
+  const pageErrors: string[] = [];
+
+  await page.addInitScript(() => {
+    window.addEventListener("securitypolicyviolation", (ev) => {
+      const w = window as unknown as {
+        __cspViolations?: Array<{
+          blockedURI: string;
+          violatedDirective: string;
+          effectiveDirective: string;
+        }>;
+      };
+      w.__cspViolations = w.__cspViolations || [];
+      w.__cspViolations.push({
+        blockedURI: ev.blockedURI,
+        violatedDirective: ev.violatedDirective,
+        effectiveDirective: ev.effectiveDirective,
+      });
+    });
+  });
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  const collectViolations = async () => {
+    const items = await page.evaluate(() => {
+      const w = window as unknown as {
+        __cspViolations?: Array<{
+          blockedURI: string;
+          violatedDirective: string;
+          effectiveDirective: string;
+        }>;
+      };
+      return w.__cspViolations ?? [];
+    });
+    cspViolations.push(...items);
+  };
+
+  // 1. Check frontend security headers on /login
+  const loginResp = await page.goto("/login");
+  expect(loginResp).not.toBeNull();
+  const loginHeaders = loginResp!.headers();
+  expect(loginHeaders["x-frame-options"]).toBe("DENY");
+  expect(loginHeaders["x-content-type-options"]).toBe("nosniff");
+  expect(loginHeaders["referrer-policy"]).toBe("strict-origin-when-cross-origin");
+  expect(loginHeaders["permissions-policy"]).toBe(
+    "camera=(), microphone=(), geolocation=()",
+  );
+  const loginCsp = loginHeaders["content-security-policy"] || "";
+  expect(loginCsp).toContain("default-src 'self'");
+  expect(loginCsp).toContain("base-uri 'self'");
+  expect(loginCsp).toContain("form-action 'self'");
+  expect(loginCsp).toContain("frame-ancestors 'none'");
+  expect(loginCsp).toContain("frame-src 'self' blob:");
+  expect(loginCsp).toContain("img-src 'self' blob:");
+  expect(loginCsp).not.toContain("data:");
+  expect(loginCsp).toContain("object-src 'none'");
+  if (process.env.NODE_ENV === "production") {
+    expect(loginCsp).not.toContain("'unsafe-eval'");
+  }
+  await collectViolations();
+
+  // 2. Register and create an org -> verify /overview headers & dashboard functionality under CSP
+  const ts = Date.now();
+  const email = `e2e-sec-hdr-${ts}@acme.com`;
+  await page.goto("/register");
+  await page.getByLabel(/full name/i).fill("Security Headers E2E");
+  await page.getByLabel(/work email/i).fill(email);
+  await page.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await page.getByRole("button", { name: /create account/i }).click();
+  await expect(page).toHaveURL(/\/overview/, { timeout: 20_000 });
+
+  const overviewResp = await page.goto("/overview");
+  expect(overviewResp).not.toBeNull();
+  const overviewHeaders = overviewResp!.headers();
+  expect(overviewHeaders["x-frame-options"]).toBe("DENY");
+  expect(overviewHeaders["content-security-policy"]).toContain("frame-ancestors 'none'");
+
+  await page.getByLabel("Organization name").fill(`CSP Org ${ts}`);
+  await page.getByRole("button", { name: /create organization/i }).click();
+  await expect(page.getByLabel("Active Organization")).toContainText(`CSP Org ${ts}`);
+  const orgId = await page.getByLabel("Active Organization").inputValue();
+  await collectViolations();
+
+  // 3. Upload a valid minimal PDF and PNG image via Documents UI and verify inline previews under CSP
+  const minimalPdf = Buffer.from(
+    "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n" +
+      "2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n" +
+      "3 0 obj<</Type/Page/MediaBox[0 0 200 200]/Parent 2 0 R>>endobj\n" +
+      "xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000054 00000 n \n0000000105 00000 n \n" +
+      "trailer<</Size 4/Root 1 0 R>>\nstartxref\n171\n%%EOF\n",
+    "utf-8",
+  );
+  // 1x1 transparent PNG
+  const minimalPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+    "base64",
+  );
+
+  await page.getByRole("link", { name: /^documents$/i }).click();
+  await expect(page).toHaveURL(/\/documents$/);
+
+  await page.locator("#doc-file").setInputFiles({
+    name: "csp-sample.pdf",
+    mimeType: "application/pdf",
+    buffer: minimalPdf,
+  });
+  await page.getByLabel("Title (optional)").fill("CSP PDF Sample");
+  await page.getByRole("button", { name: /upload document/i }).click();
+  await expect(page.getByRole("link", { name: "CSP PDF Sample" })).toBeVisible({
+    timeout: 20_000,
+  });
+
+  await page.locator("#doc-file").setInputFiles({
+    name: "csp-sample.png",
+    mimeType: "image/png",
+    buffer: minimalPng,
+  });
+  await page.getByLabel("Title (optional)").fill("CSP PNG Sample");
+  await page.getByRole("button", { name: /upload document/i }).click();
+  await expect(page.getByRole("link", { name: "CSP PNG Sample" })).toBeVisible({
+    timeout: 20_000,
+  });
+
+  // Open PDF document detail -> verify inline iframe preview + API proxy SAMEORIGIN/sandbox headers
+  await page.getByRole("link", { name: "CSP PDF Sample" }).click();
+  await expect(page).toHaveURL(/\/documents\/[a-f0-9-]+/, { timeout: 20_000 });
+  const pdfDocId = page.url().split("/documents/")[1].split("?")[0];
+
+  const inlineApiResp = await page.request.get(
+    `/api/v1/documents/${pdfDocId}/download?inline=true`,
+    { headers: { "X-Organization-Id": orgId } },
+  );
+  expect(inlineApiResp.status()).toBe(200);
+  const inlineApiHeaders = inlineApiResp.headers();
+  expect(inlineApiHeaders["x-frame-options"]).toBe("SAMEORIGIN");
+  expect(inlineApiHeaders["x-content-type-options"]).toBe("nosniff");
+  expect(inlineApiHeaders["content-security-policy"]).toContain("sandbox");
+  expect(inlineApiHeaders["content-security-policy"]).toContain("frame-ancestors 'self'");
+
+  await page.getByRole("button", { name: /original file preview/i }).click();
+  const pdfFrame = page.locator('iframe[title="CSP PDF Sample"]');
+  await expect(pdfFrame).toBeVisible();
+  expect(await pdfFrame.getAttribute("src")).toMatch(/^blob:/);
+  await collectViolations();
+
+  // Open PNG document detail -> verify inline <img> blob preview
+  await page.getByRole("link", { name: /^documents$/i }).click();
+  await page.getByRole("link", { name: "CSP PNG Sample" }).click();
+  await expect(page).toHaveURL(/\/documents\/[a-f0-9-]+/, { timeout: 20_000 });
+  await page.getByRole("button", { name: /original file preview/i }).click();
+  const imgPreview = page.locator('img[alt="CSP PNG Sample"]');
+  await expect(imgPreview).toBeVisible();
+  expect(await imgPreview.getAttribute("src")).toMatch(/^blob:/);
+  await collectViolations();
+
+  // 4. Verify /dev/outbox HTML preview iframe works cleanly under CSP
+  await page.getByRole("button", { name: /sign out/i }).click();
+  await expect(page).toHaveURL(/\/login/, { timeout: 20_000 });
+  await page.goto("/forgot-password");
+  await page.getByLabel(/email/i).fill(email);
+  await page.getByRole("button", { name: /send reset link/i }).click();
+  await expect(page.getByText(/reset link/i).first()).toBeVisible();
+
+  await page.goto("/dev/outbox");
+  await expect(page.getByText(`To: ${email}`).first()).toBeVisible();
+  await expect(page.getByTitle("Email HTML preview")).toBeVisible();
+  await collectViolations();
+
+  expect(cspViolations).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});

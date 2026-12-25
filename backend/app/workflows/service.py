@@ -26,12 +26,20 @@ from app.organizations.lifecycle import (
 )
 from app.processing.repository import JobRepository
 from app.workflows.models import WebhookDelivery, WorkflowExecution, WorkflowRule
-from app.workflows.ssrf import sign_webhook_payload, validate_webhook_url
+from app.workflows.ssrf import (
+    ValidatedWebhookTarget,
+    build_pinned_webhook_async_client,
+    build_syntax_only_webhook_target,
+    sign_webhook_payload,
+    validate_webhook_url_async,
+    validate_webhook_url_syntax,
+)
 
 if TYPE_CHECKING:
     from app.processing.worker import ClaimedJob
 
 logger = structlog.get_logger("docucentral.workflows")
+_DEFAULT_WEBHOOK_TOTAL_TIMEOUT_SECONDS = 15.0
 
 
 def _matches_condition(condition: dict[str, Any], event_data: dict[str, Any]) -> bool:
@@ -191,8 +199,31 @@ class WorkflowService:
                                 "document_id": str(document.id) if document else None,
                                 "data": event_data,
                             }
+                            if not settings.outbound_webhooks_enabled:
+                                logger.info(
+                                    "workflow_webhook_disabled_skipped",
+                                    organization_id=str(organization_id),
+                                    workflow_rule_id=str(rule.id),
+                                    trigger_event=trigger_event,
+                                )
+                                db.add(
+                                    WebhookDelivery(
+                                        organization_id=organization_id,
+                                        workflow_rule_id=rule.id,
+                                        target_url=target_url[:500],
+                                        event_type=trigger_event,
+                                        payload_json=payload,
+                                        response_status=None,
+                                        delivery_outcome="disabled",
+                                        success=False,
+                                        error_message="Outbound webhooks are disabled.",
+                                    )
+                                )
+                                actions_taken.append("webhook:disabled")
+                                continue
+
                             try:
-                                validated_url = validate_webhook_url(
+                                validated_url = validate_webhook_url_syntax(
                                     target_url,
                                     allow_private_ips=settings.webhook_allow_private_ips,
                                 )
@@ -222,13 +253,17 @@ class WorkflowService:
 
                             if http_client is not None:
                                 delivery_key = f"{exe_id}:{action_idx}"
+                                syntax_target = build_syntax_only_webhook_target(
+                                    validated_url,
+                                    allow_private_ips=settings.webhook_allow_private_ips,
+                                )
                                 (
                                     status_code,
                                     ok,
                                     inline_err,
                                     delivery_outcome,
                                 ) = await WorkflowService._post_signed_webhook(
-                                    validated_url=validated_url,
+                                    validated_target=syntax_target,
                                     payload=payload,
                                     secret_key=settings.secret_key,
                                     delivery_key=delivery_key,
@@ -360,33 +395,60 @@ class WorkflowService:
     @staticmethod
     async def _post_signed_webhook(
         *,
-        validated_url: str,
+        validated_target: ValidatedWebhookTarget,
         payload: dict[str, Any],
         secret_key: str,
         delivery_key: str,
         http_client: httpx.AsyncClient | None = None,
+        total_timeout_seconds: float = _DEFAULT_WEBHOOK_TOTAL_TIMEOUT_SECONDS,
     ) -> tuple[int | None, bool, str | None, str]:
-        """Post signed webhook and classify exact outcome for safe retry vs ambiguous timeout."""
+        """Post signed webhook using IP-pinned, no-redirect, non-buffered streaming."""
         payload_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
         sig = sign_webhook_payload(secret_key, payload_bytes)
         headers = {
             "Content-Type": "application/json",
+            "Accept-Encoding": "identity",
             "X-DocuCentral-Signature": sig,
             "X-DocuCentral-Delivery": delivery_key,
             "Idempotency-Key": delivery_key,
         }
         try:
-            if http_client is not None:
-                resp = await http_client.post(validated_url, content=payload_bytes, headers=headers)
-            else:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    resp = await client.post(validated_url, content=payload_bytes, headers=headers)
-            ok = 200 <= resp.status_code < 300
+            async with asyncio.timeout(total_timeout_seconds):
+                if http_client is not None:
+                    async with http_client.stream(
+                        "POST",
+                        validated_target.original_url,
+                        content=payload_bytes,
+                        headers=headers,
+                        follow_redirects=False,
+                    ) as resp:
+                        status_code = resp.status_code
+                else:
+                    async with (
+                        build_pinned_webhook_async_client(validated_target) as client,
+                        client.stream(
+                            "POST",
+                            validated_target.pinned_url,
+                            content=payload_bytes,
+                            headers=headers,
+                            follow_redirects=False,
+                        ) as resp,
+                    ):
+                        status_code = resp.status_code
+            ok = 200 <= status_code < 300
             return (
-                resp.status_code,
+                status_code,
                 ok,
-                None if ok else f"HTTP {resp.status_code}",
+                None if ok else f"HTTP {status_code}",
                 "succeeded" if ok else "http_error",
+            )
+        except TimeoutError:
+            # Overall wall-clock deadline hit (e.g. slow-drip response headers); treat as ambiguous
+            return (
+                None,
+                False,
+                f"TimeoutError: Webhook request exceeded {total_timeout_seconds:.1f}s deadline",
+                "ambiguous_timeout",
             )
         except (
             httpx.ConnectTimeout,
@@ -468,13 +530,33 @@ class WorkflowService:
                 )
                 return
 
-            # Re-validate SSRF outside any DB transaction before network I/O
+            if not settings.outbound_webhooks_enabled:
+                disabled_msg = "Outbound webhook delivery is disabled."
+                await WorkflowService._record_webhook_attempt(
+                    session_factory=session_factory,
+                    organization_id=job.organization_id,
+                    execution_id_str=execution_id_str,
+                    rule_uuid=rule_uuid,
+                    target_url=target_url[:500],
+                    trigger_event=trigger_event,
+                    payload=webhook_body,
+                    response_status=None,
+                    delivery_outcome="disabled",
+                    success=False,
+                    error_message=disabled_msg,
+                    final_failure=True,
+                )
+                raise NonRetryableJobError(disabled_msg)
+
+            # Re-validate SSRF + resolve pinned IP outside any DB transaction before network I/O
             try:
-                validated_url = await asyncio.to_thread(
-                    validate_webhook_url,
+                validated_target = await validate_webhook_url_async(
                     target_url,
                     allow_private_ips=settings.webhook_allow_private_ips,
+                    dns_timeout_seconds=settings.webhook_dns_timeout_seconds,
+                    dns_max_concurrency=settings.webhook_dns_max_concurrency,
                 )
+                validated_url = validated_target.original_url
             except BadRequestError as exc:
                 ssrf_err = f"{type(exc).__name__}: {exc}"
                 await WorkflowService._record_webhook_attempt(
@@ -500,7 +582,7 @@ class WorkflowService:
                 err_msg,
                 delivery_outcome,
             ) = await WorkflowService._post_signed_webhook(
-                validated_url=validated_url,
+                validated_target=validated_target,
                 payload=webhook_body,
                 secret_key=settings.secret_key,
                 delivery_key=job.idempotency_key,

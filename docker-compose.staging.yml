@@ -38,6 +38,7 @@ services:
       SESSION_COOKIE_SECURE: "true"
       TRUST_PROXY_HEADERS: "true"
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-["172.30.0.2/32"]}
+      OUTBOUND_WEBHOOKS_ENABLED: ${OUTBOUND_WEBHOOKS_ENABLED:-false}
       WEBHOOK_ALLOW_PRIVATE_IPS: "false"
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS to exact https:// staging origin JSON list}
       FRONTEND_URL: ${FRONTEND_URL:?Set FRONTEND_URL to exact https:// staging origin}
@@ -78,6 +79,7 @@ services:
       SESSION_COOKIE_SECURE: "true"
       TRUST_PROXY_HEADERS: "true"
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-["172.30.0.2/32"]}
+      OUTBOUND_WEBHOOKS_ENABLED: ${OUTBOUND_WEBHOOKS_ENABLED:-false}
       WEBHOOK_ALLOW_PRIVATE_IPS: "false"
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS to exact https:// staging origin JSON list}
       FRONTEND_URL: ${FRONTEND_URL:?Set FRONTEND_URL to exact https:// staging origin}

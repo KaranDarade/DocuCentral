@@ -278,6 +278,7 @@ def test_staging_compose_port_isolation_and_rendered_env(
         assert validated.audit_assistant_allow_external_ai is False
         assert validated.audit_assistant_trusted_ollama_hosts == []
         assert validated.audit_assistant_trusted_ollama_cidrs == []
+        assert validated.outbound_webhooks_enabled is False
         if svc_name == "backend":
             assert validated.trusted_proxy_cidrs == ["172.30.0.2/32"]
 

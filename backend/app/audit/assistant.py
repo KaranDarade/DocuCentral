@@ -140,8 +140,10 @@ class PseudonymizedAuditContext:
 
 
 _DNS_HARD_MAX_CONCURRENCY = 16
+_DNS_GLOBAL_HARD_MAX_CONCURRENCY = 32
 _DNS_SLOT_LOCK = threading.Lock()
 _dns_inflight_threads = 0
+_dns_inflight_by_pool: dict[str, int] = {}
 _dns_resolver_shutdown = False
 
 
@@ -201,6 +203,7 @@ async def _resolve_tcp_ips_async(
     timeout_seconds: float,
     max_concurrency: int,
     allow_external_ai: bool,
+    target_label: str = "Ollama",
 ) -> tuple[str, ...]:
     """Resolve hostname off the asyncio event loop with bounded timeout & concurrency.
 
@@ -214,17 +217,24 @@ async def _resolve_tcp_ips_async(
         return (str(literal_ip),)
 
     global _dns_inflight_threads
+    pool_key = target_label.strip().lower() or "default"
     effective_cap = max(1, min(max_concurrency, _DNS_HARD_MAX_CONCURRENCY))
     with _DNS_SLOT_LOCK:
         if _dns_resolver_shutdown:
             raise AuditAssistantPrivacyError(
-                f"DNS resolver shut down for Ollama hostname {hostname!r} under fail-closed policy."
-            )
-        if _dns_inflight_threads >= effective_cap:
-            raise AuditAssistantPrivacyError(
-                f"DNS resolution capacity exceeded for Ollama hostname {hostname!r} "
+                f"DNS resolver shut down for {target_label} hostname {hostname!r} "
                 "under fail-closed policy."
             )
+        pool_inflight = _dns_inflight_by_pool.get(pool_key, 0)
+        if (
+            pool_inflight >= effective_cap
+            or _dns_inflight_threads >= _DNS_GLOBAL_HARD_MAX_CONCURRENCY
+        ):
+            raise AuditAssistantPrivacyError(
+                f"DNS resolution capacity exceeded for {target_label} hostname {hostname!r} "
+                "under fail-closed policy."
+            )
+        _dns_inflight_by_pool[pool_key] = pool_inflight + 1
         _dns_inflight_threads += 1
 
     slot_state = {"released": False}
@@ -234,6 +244,11 @@ async def _resolve_tcp_ips_async(
         with _DNS_SLOT_LOCK:
             if not slot_state["released"]:
                 slot_state["released"] = True
+                remaining = max(0, _dns_inflight_by_pool.get(pool_key, 0) - 1)
+                if remaining == 0:
+                    _dns_inflight_by_pool.pop(pool_key, None)
+                else:
+                    _dns_inflight_by_pool[pool_key] = remaining
                 _dns_inflight_threads = max(0, _dns_inflight_threads - 1)
 
     loop = asyncio.get_running_loop()
@@ -261,7 +276,7 @@ async def _resolve_tcp_ips_async(
 
     worker = threading.Thread(
         target=_run_resolve,
-        name="audit-assistant-dns",
+        name=f"{pool_key}-dns",
         daemon=True,
     )
     try:
@@ -269,22 +284,25 @@ async def _resolve_tcp_ips_async(
     except Exception as exc:
         _release_slot_once()
         raise AuditAssistantPrivacyError(
-            f"DNS resolver unavailable for Ollama hostname {hostname!r} under fail-closed policy."
+            f"DNS resolver unavailable for {target_label} hostname {hostname!r} "
+            "under fail-closed policy."
         ) from exc
 
     try:
         return await asyncio.wait_for(fut, timeout=timeout_seconds)
     except TimeoutError as exc:
         raise AuditAssistantPrivacyError(
-            f"DNS resolution timed out for Ollama hostname {hostname!r} under fail-closed policy."
+            f"DNS resolution timed out for {target_label} hostname {hostname!r} "
+            "under fail-closed policy."
         ) from exc
     except OSError as exc:
         if not allow_external_ai:
             raise AuditAssistantPrivacyError(
-                f"Unable to resolve Ollama hostname {hostname!r} under fail-closed local policy."
+                f"Unable to resolve {target_label} hostname {hostname!r} "
+                "under fail-closed local policy."
             ) from exc
         raise AuditAssistantPrivacyError(
-            f"Unable to resolve Ollama hostname {hostname!r}."
+            f"Unable to resolve {target_label} hostname {hostname!r}."
         ) from exc
 
 
