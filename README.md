@@ -7,10 +7,10 @@ DocuCentral ingests multi-format enterprise documents, parses text and scanned i
 ## Core Architecture
 
 - **Backend:** FastAPI (`create_app` factory) + SQLAlchemy 2 Async + AsyncPG + PostgreSQL 18 (`pgvector`) + standalone PostgreSQL-backed background worker (`SKIP LOCKED`, leases, fencing tokens, upload-intent reconciler, bounded retention reaper).
-- **Database Security:** Four-role PostgreSQL model (`docucentral_migrator`, `docucentral_app`, `docucentral_worker`, `docucentral_queue_definer`), `FORCE ROW LEVEL SECURITY` across all 25 tenant-scoped tables, Argon2id sessions, HttpOnly cookies, and SPA CSRF enforcement.
+- **Database Security:** Four-role PostgreSQL model (`docucentral_migrator`, `docucentral_app`, `docucentral_worker`, `docucentral_queue_definer`), `FORCE ROW LEVEL SECURITY` across all 26 tenant-scoped tables, Argon2id sessions, HttpOnly cookies, and SPA CSRF enforcement.
 - **Parsing & OCR (Permissive Licenses Only):** `pypdf`, `pdfplumber`, `python-docx`, `openpyxl`, `python-pptx`, `Pillow`, `pypdfium2`, and lazy `rapidocr-onnxruntime` (MIT / Apache-2.0 / BSD; zero AGPL dependencies). Benchmarked at `158.94 MB` peak RSS on an 8 GB host (`docs/benchmarks/stage3-parsing-benchmark.json`).
 - **AI Providers:** Unified `AIProvider` interface supporting local Ollama (`qwen3:4b`, `nomic-embed-text:latest`), Google Gemini, OpenAI, and deterministic offline evaluation/testing.
-- **Frontend:** Next.js 15 App Router, React 19, TypeScript strict, Tailwind CSS v4, TanStack Query, Zustand, and Playwright E2E coverage across all platform workspaces (`/overview`, `/documents`, `/reviews`, `/chat`, `/workflows`, `/notifications`, `/ai-ops`, `/team`, `/audit`, `/settings`).
+- **Frontend:** Next.js 15 App Router, React 19, TypeScript strict, Tailwind CSS v4, TanStack Query, Zustand, and Playwright E2E coverage across all platform workspaces (`/overview`, `/documents`, `/reviews`, `/chat`, `/workflows`, `/notifications`, `/activity`, `/ai-ops`, `/team`, `/audit`, `/settings`).
 
 ## Quick Start (Docker Compose)
 

@@ -26,6 +26,7 @@ Private Network:
 
 - **Do NOT use an 8 GB developer laptop** to run the full production/staging container stack (`db` + `backend` + `worker` + `frontend` + `proxy`) alongside RapidOCR or Ollama.
 - **Recommended Single-Node Staging Host:** `>= 4 vCPU / 16 GB RAM / 60 GB SSD` Linux VM (Ubuntu 24.04 LTS), or `4 GB–8 GB RAM` App VM paired with **Managed PostgreSQL 18 (`pgvector`)** + **Managed S3/R2**.
+- **Portfolio Demo Planning Note:** For a low-concurrency interview/portfolio demonstration using synthetic documents and deterministic AI (`WORKER_MAX_CONCURRENT_JOBS=1`, no Ollama), a single-node AWS `ap-southeast-2` (Sydney) `m7i-flex.large` (`2 vCPU / 8 GiB RAM`) deployment with reduced Compose memory caps and swap is planned separately. That AWS overlay and CloudFormation template are **not yet created or provisioned** in this repository.
 - Ensure `POSTGRES` connection limits comfortably cover `backend` (`DB_POOL_SIZE=5`, `DB_MAX_OVERFLOW=10`) + `worker` (`WORKER_MAX_CONCURRENT_JOBS + 1`).
 
 ## 3. Environment & Secret Management
@@ -45,7 +46,8 @@ Private Network:
   - Assistant usage is **Admin-only**, strictly read-only (schema-validated structured `AuditQueryIntent`, zero AI-generated SQL, no persisted conversation history), with PII stripped before Stage 2 explanation payloads (`audit.assistant_queried` stores metadata/counts/filters without raw question text) and an external-AI disclosure banner shown in the UI prior to submission when enabled.
   - Long-running assistant inferences hold a dedicated `audit_assistant` execution lease (`0008_audit_assistant_lease_kind`) with background heartbeat renewal so organization deactivation drains cleanly.
   - Rate limiting (`AUDIT_ASSISTANT_RATE_LIMIT_MAX_REQUESTS=15` / `AUDIT_ASSISTANT_RATE_LIMIT_WINDOW_SECONDS=60` per `(organization_id, user_id)`) is **process-local in-memory**; multi-replica API deployments multiply effective allowance per worker process unless fronted by shared gateway throttling.
-- **Staging TLS & Cookies:** `APP_ENV=production`, `SESSION_COOKIE_SECURE=true`, `TRUST_PROXY_HEADERS=true`, `WEBHOOK_ALLOW_PRIVATE_IPS=false`, and exact non-local `https://` URLs in `CORS_ORIGINS` and `FRONTEND_URL`.
+- **Staging TLS, Webhooks & Security Headers:** `APP_ENV=production`, `SESSION_COOKIE_SECURE=true`, `TRUST_PROXY_HEADERS=true`, `OUTBOUND_WEBHOOKS_ENABLED=false` (default kill-switch in both `backend` and `worker`, checked by `check-staging-compose.py`), `WEBHOOK_ALLOW_PRIVATE_IPS=false` (enforcing `PinnedIPTransport` DNS-rebinding pinning and strict IP/URL blocking), and exact non-local `https://` URLs in `CORS_ORIGINS` and `FRONTEND_URL`. Next.js production builds (`frontend/next.config.ts` / `frontend/src/lib/security-headers.ts`) emit strict `Content-Security-Policy` (no `'unsafe-eval'`, `frame-ancestors 'none'`, `img-src 'self' blob:`, `object-src 'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy` on `/((?!api(?:/|$)).*)`; `deploy/caddy/Caddyfile` does not set `CSP` or `X-Frame-Options`, allowing both Next.js frontend headers and FastAPI's `/api/v1/documents/{id}/download?inline=true` (`SAMEORIGIN` + `sandbox` CSP) to pass through intact.
+- **Keyless AWS S3 IAM Auth:** When `STORAGE_BACKEND=s3` uses an EC2 IAM instance profile, leave `S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, and `S3_SECRET_ACCESS_KEY` blank; `S3StorageBackend.__init__` normalizes blank/whitespace strings to `None` so `boto3` falls back to its standard credential chain (live AWS S3 verification remains pending deployment).
 
 ## 4. Embedding Model Separation & Re-Indexing Cutover
 
@@ -103,7 +105,14 @@ Private Network:
 - **Worker Recovery & Dead-Letter Replay:** Stuck leases are automatically reaped after `WORKER_LEASE_SECONDS`. Dead-letter jobs (`status='dead'`) preserve `last_error`; after fixing root cause (e.g., temporary upstream outage), replay via `POST /api/v1/documents/{id}/reprocess`.
 - **Rollback:** Check out previous Git tag/commit (`git checkout <prev_sha>`), run `alembic downgrade -1` only if a schema migration was included and is backward-incompatible, and redeploy `up -d`.
 
-## 7. Staging Acceptance Test Checklist
+## 7. Current Readiness Distinction (at `b017f75`)
+
+- **Working configuration in repository:** Generic `docker-compose.staging.yml`, `deploy/caddy/Caddyfile`, `deploy/scripts/staging-smoke.sh`, and `docker/init-roles.sh`.
+- **Automated configuration & security validation (in CI):** `docker compose config --quiet`, `deploy/scripts/check-staging-compose.py` (12 required fail-closed variables + `OUTBOUND_WEBHOOKS_ENABLED=false` + Caddy-only ports `80`/`443`), `backend/tests/test_staging_security.py`, `frontend/src/__tests__/next-security-headers.test.ts`, and Playwright E2E security-header checks.
+- **Actual AWS deployment:** **Not yet performed** (no AWS overlay, CloudFormation template, EC2 instance, or S3 bucket provisioned).
+- **Live external integration verification:** **Pending** for AWS S3/IAM, external SMTP relay, and cloud Gemini/OpenAI APIs. Local Ollama inference, synthetic OCR corpus, and local `pg_dump`/`pg_restore` were historically verified on `2026-12-03` (see [MASTER_BUILD_STATUS.md](../implementation/MASTER_BUILD_STATUS.md)).
+
+## 8. Staging Acceptance Test Checklist
 
 ### Authentication & Tenancy
 - [ ] User registration / org invitation acceptance (verified via test inbox, never sending external customer emails)
