@@ -10,9 +10,10 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+import app.workflows.ssrf as webhook_ssrf
 from app.ai.providers import (
     AIGenerationResult,
     AIProviderError,
@@ -1174,3 +1175,843 @@ async def test_messy_llm_extraction_glitches_route_to_review_without_mutation(
     reviews = (await client.get("/api/v1/reviews", headers={"X-Organization-Id": org_id})).json()
     assert len(reviews) == 1
     assert "Arithmetic mismatch" in reviews[0]["reason"]
+
+
+async def test_webhook_ssrf_strict_url_ip_ranges_and_ipv6_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject CGNAT, NAT64, IPv4-mapped IPv6, credentials, fragments, and trailing-dot hosts."""
+    from app.core.exceptions import BadRequestError
+
+    for bad_url in (
+        "https://user:pass@93.184.216.34/hook",
+        "https://user@93.184.216.34/hook",
+        "https://93.184.216.34/hook#frag",
+        "https://93.184.216.34/#",
+        "https://localhost./hook",
+        "https://metadata.google.internal./latest/meta-data/",
+        "https://db.internal./hook",
+        "https://printer.local./hook",
+        "https://100.64.0.1/hook",
+        "https://100.127.255.254/hook",
+        "https://[::ffff:127.0.0.1]/hook",
+        "https://[::ffff:169.254.169.254]/latest",
+        "https://[::ffff:100.64.0.1]/hook",
+        "https://[64:ff9b::127.0.0.1]/hook",
+        "https://[64:ff9b::93.184.216.34]/hook",
+        "https://[64:ff9b:1::10.0.0.1]/hook",
+        "https://[2002:7f00:1::1]/hook",
+        "https://[fc00::1]/hook",
+        "https://[fe80::1]/hook",
+        "https://[ff02::1]/hook",
+        "https://[::]/hook",
+        "http://93.184.216.34/hook",
+        "https://93.184.216.34:99999/hook",
+    ):
+        with pytest.raises(BadRequestError):
+            await webhook_ssrf.validate_webhook_url_async(bad_url, allow_private_ips=False)
+
+    # Valid public IPv4 & IPv6 literals and trailing-dot public DNS pass with proper Host/SNI
+    with monkeypatch.context() as m:
+        for blocked_resolved in (
+            ("100.64.0.5",),
+            ("64:ff9b::127.0.0.1",),
+            ("::ffff:10.0.0.1",),
+            ("93.184.216.34", "100.64.0.1"),
+        ):
+
+            async def _fake_resolve(
+                _host: str,
+                _port: int,
+                *,
+                ips: tuple[str, ...] = blocked_resolved,
+                **_kw: Any,
+            ) -> tuple[str, ...]:
+                return ips
+
+            m.setattr(webhook_ssrf, "_resolve_tcp_ips_async", _fake_resolve)
+            with pytest.raises(BadRequestError):
+                await webhook_ssrf.validate_webhook_url_async(
+                    "https://hooks.example.com/ingest", allow_private_ips=False
+                )
+
+    v4 = await webhook_ssrf.validate_webhook_url_async(
+        "https://93.184.216.34:8443/events?v=1", allow_private_ips=False
+    )
+    assert v4.pinned_ip == "93.184.216.34"
+    assert v4.pinned_url == "https://93.184.216.34:8443/events?v=1"
+    assert v4.host_header == "93.184.216.34:8443"
+    assert v4.sni_hostname is None
+
+    v6 = await webhook_ssrf.validate_webhook_url_async(
+        "https://[2606:2800:220:1:248:1893:25c8:1946]/events", allow_private_ips=False
+    )
+    assert v6.pinned_ip == "2606:2800:220:1:248:1893:25c8:1946"
+    assert v6.pinned_url == "https://[2606:2800:220:1:248:1893:25c8:1946]/events"
+    assert v6.host_header == "[2606:2800:220:1:248:1893:25c8:1946]"
+    assert v6.sni_hostname is None
+
+    async def _fake_public_dns(_host: str, _port: int, **_kw: Any) -> tuple[str, ...]:
+        return ("93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946")
+
+    monkeypatch.setattr(webhook_ssrf, "_resolve_tcp_ips_async", _fake_public_dns)
+    dns_target = await webhook_ssrf.validate_webhook_url_async(
+        "https://hooks.example.com./v1/hook?a=1", allow_private_ips=False
+    )
+    assert dns_target.pinned_ip == "93.184.216.34"
+    assert dns_target.pinned_url == "https://93.184.216.34/v1/hook?a=1"
+    assert dns_target.host_header == "hooks.example.com"
+    assert dns_target.sni_hostname == "hooks.example.com"
+
+
+async def test_webhook_pinned_transport_prevents_rebinding_redirects_proxies_and_large_bodies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real TCP server tests for IP pinning, no redirects, trust_env=False, and streaming."""
+    import socket
+
+    from app.audit.assistant import PinnedIPTransport
+    from app.workflows.service import WorkflowService
+
+    received_requests: list[tuple[str, dict[str, str], bytes]] = []
+    trap_hits = 0
+
+    async def _handle_webhook(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_head = await reader.readuntil(b"\r\n\r\n")
+            lines = raw_head.decode("latin-1").split("\r\n")
+            req_line = lines[0]
+            hdrs: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            clen = int(hdrs.get("content-length", "0"))
+            body = await reader.readexactly(clen) if clen > 0 else b""
+            received_requests.append((req_line, hdrs, body))
+
+            if req_line.startswith("POST /redirect"):
+                writer.write(
+                    b"HTTP/1.1 302 Found\r\n"
+                    b"Location: http://127.0.0.1:1/internal\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+            elif req_line.startswith("POST /huge"):
+                # Send headers claiming a massive 10 MiB body; client must inspect status & close
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\nConnection: close\r\n\r\n"
+                )
+                await writer.drain()
+                chunk = b"X" * 65536
+                for _ in range(160):
+                    writer.write(chunk)
+                    await writer.drain()
+            else:
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    async def _handle_trap(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal trap_hits
+        trap_hits += 1
+        writer.close()
+
+    srv = await asyncio.start_server(_handle_webhook, "127.0.0.1", 0)
+    trap_srv = await asyncio.start_server(_handle_trap, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    trap_port = trap_srv.sockets[0].getsockname()[1]
+
+    try:
+        # 1. Proxy env vars must be ignored (trust_env=False)
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{trap_port}")
+        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{trap_port}")
+        monkeypatch.setenv("ALL_PROXY", f"http://127.0.0.1:{trap_port}")
+
+        # 2. DNS returns pinned IP once; later getaddrinfo attempts (rebinding) fail loudly
+        async def _fake_resolve_local(_host: str, _port: int, **_kw: Any) -> tuple[str, ...]:
+            return ("127.0.0.1",)
+
+        monkeypatch.setattr(webhook_ssrf, "_resolve_tcp_ips_async", _fake_resolve_local)
+        monkeypatch.setattr(webhook_ssrf, "_is_blocked_webhook_ip", lambda _ip: False)
+        strict_https_target = await webhook_ssrf.validate_webhook_url_async(
+            f"https://rebind.example.com:{port}/events?src=test",
+            allow_private_ips=False,
+        )
+        assert strict_https_target.pinned_url == f"https://127.0.0.1:{port}/events?src=test"
+        assert strict_https_target.host_header == f"rebind.example.com:{port}"
+        assert strict_https_target.sni_hostname == "rebind.example.com"
+
+        target = await webhook_ssrf.validate_webhook_url_async(
+            f"http://rebind.example.com:{port}/events?src=test",
+            allow_private_ips=True,
+        )
+        # Re-bind target to resolved 127.0.0.1 while keeping original Host header
+        target = webhook_ssrf.ValidatedWebhookTarget(
+            original_url=target.original_url,
+            pinned_url=f"http://127.0.0.1:{port}/events?src=test",
+            host_header=target.host_header,
+            sni_hostname=target.sni_hostname,
+            resolved_ips=("127.0.0.1",),
+            pinned_ip="127.0.0.1",
+        )
+
+        def _forbid_dns(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("httpx must not perform a second DNS lookup for pinned target")
+
+        monkeypatch.setattr(socket, "getaddrinfo", _forbid_dns)
+
+        # Verify PinnedIPTransport is actually reused and injects SNI on HTTPS requests
+        transport_probe_seen: dict[str, Any] = {}
+
+        async def _probe_inner(req: httpx.Request) -> httpx.Response:
+            transport_probe_seen["host"] = req.headers.get("host")
+            transport_probe_seen["sni"] = req.extensions.get("sni_hostname")
+            transport_probe_seen["url"] = str(req.url)
+            return httpx.Response(200)
+
+        https_target = webhook_ssrf.ValidatedWebhookTarget(
+            original_url="https://rebind.example.com/hook",
+            pinned_url="https://93.184.216.34/hook",
+            host_header="rebind.example.com",
+            sni_hostname="rebind.example.com",
+            resolved_ips=("93.184.216.34",),
+            pinned_ip="93.184.216.34",
+        )
+        async with webhook_ssrf.build_pinned_webhook_async_client(
+            https_target,
+            inner_transport=httpx.MockTransport(_probe_inner),
+        ) as probe_client:
+            assert isinstance(probe_client._transport, PinnedIPTransport)
+            assert probe_client.trust_env is False
+            assert probe_client.follow_redirects is False
+            await probe_client.post(https_target.pinned_url, content=b"{}")
+        assert transport_probe_seen == {
+            "host": "rebind.example.com",
+            "sni": "rebind.example.com",
+            "url": "https://93.184.216.34/hook",
+        }
+
+        status_code, ok, err, outcome = await WorkflowService._post_signed_webhook(
+            validated_target=target,
+            payload={"hello": "world"},
+            secret_key="test-secret-key-at-least-thirty-two-chars-long",
+            delivery_key="deliv-pin-1",
+        )
+        assert (status_code, ok, err, outcome) == (200, True, None, "succeeded")
+        assert trap_hits == 0
+        assert received_requests[-1][0] == "POST /events?src=test HTTP/1.1"
+        assert received_requests[-1][1]["host"] == f"rebind.example.com:{port}"
+
+        # 3. Redirects (302 -> internal target) are NOT followed
+        redir_target = webhook_ssrf.ValidatedWebhookTarget(
+            original_url=f"http://rebind.example.com:{port}/redirect",
+            pinned_url=f"http://127.0.0.1:{port}/redirect",
+            host_header=f"rebind.example.com:{port}",
+            sni_hostname="rebind.example.com",
+            resolved_ips=("127.0.0.1",),
+            pinned_ip="127.0.0.1",
+        )
+        r_status, r_ok, r_err, r_outcome = await WorkflowService._post_signed_webhook(
+            validated_target=redir_target,
+            payload={"hello": "redirect"},
+            secret_key="test-secret-key-at-least-thirty-two-chars-long",
+            delivery_key="deliv-redir-1",
+        )
+        assert (r_status, r_ok, r_err, r_outcome) == (302, False, "HTTP 302", "http_error")
+
+        # 4. Huge 10 MiB response body is not buffered; connection closes cleanly after status check
+        huge_target = webhook_ssrf.ValidatedWebhookTarget(
+            original_url=f"http://rebind.example.com:{port}/huge",
+            pinned_url=f"http://127.0.0.1:{port}/huge",
+            host_header=f"rebind.example.com:{port}",
+            sni_hostname="rebind.example.com",
+            resolved_ips=("127.0.0.1",),
+            pinned_ip="127.0.0.1",
+        )
+        h_status, h_ok, _h_err, h_outcome = await WorkflowService._post_signed_webhook(
+            validated_target=huge_target,
+            payload={"hello": "huge"},
+            secret_key="test-secret-key-at-least-thirty-two-chars-long",
+            delivery_key="deliv-huge-1",
+        )
+        assert (h_status, h_ok, h_outcome) == (200, True, "succeeded")
+    finally:
+        srv.close()
+        trap_srv.close()
+        await srv.wait_closed()
+        await trap_srv.wait_closed()
+
+
+async def test_webhook_async_dns_timeout_concurrency_and_nonblocking_event_loop(
+    _clean_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slow DNS does not block FastAPI's event loop and enforces timeout + concurrency limits."""
+    import threading
+    import time
+
+    import app.audit.assistant as assistant_mod
+    from app.core.exceptions import BadRequestError
+
+    release_dns = threading.Event()
+    dns_entered = threading.Event()
+    dns_exited = threading.Event()
+    try:
+
+        def _slow_dns(_host: str, _port: int) -> tuple[str, ...]:
+            dns_entered.set()
+            release_dns.wait(timeout=2.0)
+            dns_exited.set()
+            return ("93.184.216.34",)
+
+        monkeypatch.setattr(assistant_mod, "_resolve_tcp_ips", _slow_dns)
+
+        cfg = Settings(
+            **{
+                **get_test_settings().model_dump(),
+                "webhook_dns_timeout_seconds": 0.2,
+                "webhook_dns_max_concurrency": 1,
+            }
+        )
+        app = create_app(cfg)
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://testserver",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            ) as client,
+        ):
+            await client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "wh-dns@example.com",
+                    "full_name": "WH DNS",
+                    "password": "Password123!",
+                },
+            )
+            org_id = (
+                await client.post("/api/v1/organizations", json={"name": "WH DNS Org"})
+            ).json()["id"]
+
+            create_task = asyncio.create_task(
+                client.post(
+                    "/api/v1/workflows",
+                    headers={"X-Organization-Id": org_id},
+                    json={
+                        "name": "Slow DNS Hook",
+                        "trigger_event": "validation.failed",
+                        "condition_json": {},
+                        "actions_json": [
+                            {"type": "webhook", "url": "https://slow-dns.example.com/hook"}
+                        ],
+                    },
+                )
+            )
+            # Wait until slow DNS thread starts, then confirm /health stays non-blocked (<0.15s)
+            for _ in range(40):
+                if dns_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert dns_entered.is_set()
+
+            t0 = time.monotonic()
+            health_res = await client.get("/health")
+            health_elapsed = time.monotonic() - t0
+            assert health_res.status_code == 200
+            assert health_elapsed < 0.15
+
+            slow_res = await create_task
+            assert slow_res.status_code == 400
+            assert "timed out" in slow_res.json()["error"]["message"].lower()
+
+        # Wait for the timed-out DNS thread to release its slot before saturation check
+        release_dns.set()
+        for _ in range(40):
+            if dns_exited.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert dns_exited.is_set()
+        await asyncio.sleep(0.02)
+
+        # Verify bounded concurrency fails closed on slot saturation
+        release_dns.clear()
+        dns_entered.clear()
+        dns_exited.clear()
+        first = asyncio.create_task(
+            webhook_ssrf.validate_webhook_url_async(
+                "https://slow-a.example.com/hook",
+                allow_private_ips=False,
+                dns_timeout_seconds=1.0,
+                dns_max_concurrency=1,
+            )
+        )
+        for _ in range(40):
+            if dns_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert dns_entered.is_set()
+        with pytest.raises(BadRequestError, match="capacity exceeded"):
+            await webhook_ssrf.validate_webhook_url_async(
+                "https://slow-b.example.com/hook",
+                allow_private_ips=False,
+                dns_timeout_seconds=1.0,
+                dns_max_concurrency=1,
+            )
+        release_dns.set()
+        await first
+    finally:
+        release_dns.set()
+
+
+async def test_webhook_disabled_by_default_and_db_txn_isolation(
+    _clean_db: None,
+    admin_session_factory: async_sessionmaker[AsyncSession],
+    worker_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OUTBOUND_WEBHOOKS_ENABLED defaults false and blocks webhooks while keeping notify/tag."""
+    import app.audit.assistant as assistant_mod
+    from app.workflows.models import WorkflowRule
+    from app.workflows.service import WorkflowService
+
+    default_cfg = Settings(
+        secret_key="test-secret-key-at-least-thirty-two-chars-long",
+        database_url=DEFAULT_APP_URL,
+    )
+    assert default_cfg.outbound_webhooks_enabled is False
+
+    disabled_cfg = Settings(
+        **{**get_test_settings().model_dump(), "outbound_webhooks_enabled": False}
+    )
+
+    dns_calls = 0
+
+    def _forbid_dns(*_a: Any, **_kw: Any) -> Any:
+        nonlocal dns_calls
+        dns_calls += 1
+        raise AssertionError("DNS must not be invoked")
+
+    monkeypatch.setattr(assistant_mod, "_resolve_tcp_ips", _forbid_dns)
+
+    app = create_app(disabled_cfg)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://testserver",
+            headers={"X-Requested-With": "XMLHttpRequest"},
+        ) as client,
+    ):
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "wh-disabled@example.com",
+                "full_name": "WH Disabled",
+                "password": "Password123!",
+            },
+        )
+        org_id = (
+            await client.post("/api/v1/organizations", json={"name": "WH Disabled Org"})
+        ).json()["id"]
+
+        # 1. Creating a webhook rule fails cleanly without invoking DNS
+        bad_create = await client.post(
+            "/api/v1/workflows",
+            headers={"X-Organization-Id": org_id},
+            json={
+                "name": "Blocked Hook",
+                "trigger_event": "validation.failed",
+                "condition_json": {},
+                "actions_json": [{"type": "webhook", "url": "https://hooks.example.com/hook"}],
+            },
+        )
+        assert bad_create.status_code == 400
+        assert "disabled" in bad_create.json()["error"]["message"].lower()
+        assert dns_calls == 0
+
+        # 2. Updating a notify rule to add a webhook or re-enabling a webhook rule fails cleanly
+        ok_rule = await client.post(
+            "/api/v1/workflows",
+            headers={"X-Organization-Id": org_id},
+            json={
+                "name": "Notify & Tag Rule",
+                "trigger_event": "document.uploaded",
+                "condition_json": {},
+                "actions_json": [
+                    {"type": "notify", "title": "Notify Still Works"},
+                    {"type": "add_tag", "tag": "triage"},
+                ],
+            },
+        )
+        assert ok_rule.status_code == 201
+        ok_rule_id = ok_rule.json()["id"]
+
+        bad_patch = await client.patch(
+            f"/api/v1/workflows/{ok_rule_id}",
+            headers={"X-Organization-Id": org_id},
+            json={
+                "actions_json": [{"type": "webhook", "url": "https://hooks.example.com/hook"}],
+            },
+        )
+        assert bad_patch.status_code == 400
+        assert dns_calls == 0
+
+        # Insert pre-existing inactive webhook rule + document to test enable & dispatch
+        up = await client.post(
+            "/api/v1/documents",
+            headers={"X-Organization-Id": org_id},
+            files={"file": ("tag_me.txt", b"hello workflow", "text/plain")},
+        )
+        assert up.status_code == 201
+        doc_id = uuid.UUID(up.json()["id"])
+
+        async with admin_session_factory() as db:
+            await set_tenant_context(db, uuid.UUID(org_id))
+            inactive_wh_rule = WorkflowRule(
+                organization_id=uuid.UUID(org_id),
+                name="Legacy Inactive Hook",
+                trigger_event="document.uploaded",
+                condition_json={},
+                actions_json=[
+                    {"type": "notify", "title": "Legacy Notify"},
+                    {"type": "add_tag", "tag": "legacy-tag"},
+                    {"type": "webhook", "url": "https://hooks.example.com/legacy"},
+                ],
+                is_active=False,
+            )
+            db.add(inactive_wh_rule)
+            await db.commit()
+            inactive_rule_id = inactive_wh_rule.id
+
+        enable_res = await client.patch(
+            f"/api/v1/workflows/{inactive_rule_id}",
+            headers={"X-Organization-Id": org_id},
+            json={"is_active": True},
+        )
+        assert enable_res.status_code == 400
+        assert dns_calls == 0
+
+        # 3. dispatch_event with an active legacy webhook rule skips webhook & keeps notify/add_tag
+        async with admin_session_factory() as db:
+            await set_tenant_context(db, uuid.UUID(org_id))
+            await db.execute(
+                text("UPDATE public.workflow_rules SET is_active = true WHERE id = :rid"),
+                {"rid": inactive_rule_id},
+            )
+            from app.documents.models import Document
+
+            doc = (await db.execute(select(Document).where(Document.id == doc_id))).scalar_one()
+            exes = await WorkflowService.dispatch_event(
+                db,
+                organization_id=uuid.UUID(org_id),
+                trigger_event="document.uploaded",
+                document=doc,
+                event_data={"document_type_slug": "invoice"},
+                settings=disabled_cfg,
+            )
+            await db.commit()
+            assert any("notify" in ex.actions_taken for ex in exes)
+            assert any("add_tag:triage" in ex.actions_taken for ex in exes)
+            assert any("webhook:disabled" in ex.actions_taken for ex in exes)
+            assert "triage" in doc.tags
+            assert "legacy-tag" in doc.tags
+            queued_wh = (
+                await db.execute(
+                    text(
+                        "SELECT count(*) FROM public.processing_jobs "
+                        "WHERE job_type = 'deliver_webhook'"
+                    )
+                )
+            ).scalar_one()
+            assert queued_wh == 0
+            assert dns_calls == 0
+
+        # 4. Queued deliver_webhook job fails immediately without retries, DNS, or HTTP
+        from app.processing.repository import JobRepository
+
+        async with admin_session_factory() as db:
+            await set_tenant_context(db, uuid.UUID(org_id))
+            await db.execute(
+                text("DELETE FROM public.processing_jobs WHERE document_id = :d"),
+                {"d": doc_id},
+            )
+            _, _, _, wh_job = await JobRepository.enqueue_idempotent(
+                db,
+                organization_id=uuid.UUID(org_id),
+                document_id=doc_id,
+                document_ver=1,
+                job_type="deliver_webhook",
+                content_sha256="disabled-wh-job-sha",
+                payload={
+                    "execution_id": str(uuid.uuid4()),
+                    "workflow_rule_id": str(inactive_rule_id),
+                    "document_id": str(doc_id),
+                    "trigger_event": "document.uploaded",
+                    "target_url": "https://hooks.example.com/queued",
+                    "payload": {"event": "document.uploaded"},
+                },
+            )
+            await db.commit()
+            assert wh_job is not None
+            wh_job_id = wh_job.id
+
+        worker = JobWorker(
+            worker_session_factory,
+            worker_id="wh-disabled-worker",
+            handlers={
+                "deliver_webhook": lambda j: WorkflowService.execute_webhook_delivery_job(
+                    j, session_factory=worker_session_factory, settings=disabled_cfg
+                )
+            },
+        )
+        await worker.run_once(include_maintenance=False)
+        assert dns_calls == 0
+
+        async with admin_session_factory() as db:
+            await set_tenant_context(db, uuid.UUID(org_id))
+            job_row = (
+                await db.execute(
+                    text(
+                        "SELECT status::text, attempts FROM public.processing_jobs WHERE id = :jid"
+                    ),
+                    {"jid": wh_job_id},
+                )
+            ).one()
+            assert job_row[0] == "dead"
+            assert job_row[1] == 1
+            lease_cnt = (
+                await db.execute(
+                    text(
+                        "SELECT count(*) FROM public.organization_execution_leases "
+                        "WHERE organization_id = :oid"
+                    ),
+                    {"oid": uuid.UUID(org_id)},
+                )
+            ).scalar_one()
+            assert lease_cnt == 0
+
+        # 5. dispatch_event with webhooks ENABLED still performs ZERO DNS lookups inside DB txn
+        enabled_cfg = Settings(
+            **{**get_test_settings().model_dump(), "outbound_webhooks_enabled": True}
+        )
+        async with admin_session_factory() as db:
+            await set_tenant_context(db, uuid.UUID(org_id))
+            doc = (await db.execute(select(Document).where(Document.id == doc_id))).scalar_one()
+            exes_en = await WorkflowService.dispatch_event(
+                db,
+                organization_id=uuid.UUID(org_id),
+                trigger_event="document.uploaded",
+                document=doc,
+                event_data={"document_type_slug": "invoice"},
+                settings=enabled_cfg,
+                dedupe_prefix="enabled-no-dns-in-txn",
+            )
+            await db.commit()
+            assert any("webhook:queued" in ex.actions_taken for ex in exes_en)
+            assert dns_calls == 0
+
+
+def test_dns_timeout_and_concurrency_settings_validation() -> None:
+    """Reject NaN, infinity, non-positive, >30s timeouts, and out-of-range concurrency limits."""
+    base: dict[str, Any] = {
+        "secret_key": "test-secret-key-at-least-thirty-two-chars-long",
+        "database_url": DEFAULT_APP_URL,
+    }
+    defaults = Settings(**base)
+    assert defaults.webhook_dns_timeout_seconds == 3.0
+    assert defaults.webhook_dns_max_concurrency == 8
+    assert defaults.audit_assistant_dns_timeout_seconds == 3.0
+    assert defaults.audit_assistant_dns_max_concurrency == 8
+
+    for timeout_field, env_name in (
+        ("webhook_dns_timeout_seconds", "WEBHOOK_DNS_TIMEOUT_SECONDS"),
+        ("audit_assistant_dns_timeout_seconds", "AUDIT_ASSISTANT_DNS_TIMEOUT_SECONDS"),
+    ):
+        for bad_timeout in (float("nan"), float("inf"), float("-inf"), 0.0, -1.0, 30.1):
+            with pytest.raises(ValidationError, match=env_name):
+                Settings(**base, **{timeout_field: bad_timeout})
+        for ok_timeout in (0.1, 30.0):
+            cfg = Settings(**base, **{timeout_field: ok_timeout})
+            assert getattr(cfg, timeout_field) == ok_timeout
+
+    for conc_field, env_name in (
+        ("webhook_dns_max_concurrency", "WEBHOOK_DNS_MAX_CONCURRENCY"),
+        ("audit_assistant_dns_max_concurrency", "AUDIT_ASSISTANT_DNS_MAX_CONCURRENCY"),
+    ):
+        for bad_conc in (0, -1, 17):
+            with pytest.raises(ValidationError, match=env_name):
+                Settings(**base, **{conc_field: bad_conc})
+        for ok_conc in (1, 16):
+            cfg = Settings(**base, **{conc_field: ok_conc})
+            assert getattr(cfg, conc_field) == ok_conc
+
+
+async def test_dns_concurrency_pools_isolated_between_webhooks_and_audit_assistant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Saturating Webhook DNS does not starve Ollama DNS, and vice versa."""
+    import threading
+
+    import app.audit.assistant as assistant_mod
+    from app.core.exceptions import BadRequestError
+
+    wh_entered = threading.Event()
+    wh_release = threading.Event()
+    ollama_entered = threading.Event()
+    ollama_release = threading.Event()
+    seen_threads: dict[str, str] = {}
+
+    def _mock_resolve(host: str, _port: int) -> tuple[str, ...]:
+        seen_threads[host] = threading.current_thread().name
+        if host.startswith("wh-block"):
+            wh_entered.set()
+            wh_release.wait(timeout=2.0)
+            return ("93.184.216.34",)
+        if host.startswith("ollama-block"):
+            ollama_entered.set()
+            ollama_release.wait(timeout=2.0)
+            return ("127.0.0.1",)
+        return ("93.184.216.34",) if host.startswith("wh-") else ("127.0.0.1",)
+
+    monkeypatch.setattr(assistant_mod, "_resolve_tcp_ips", _mock_resolve)
+
+    try:
+        # 1. Saturate webhook DNS pool (and trigger timeout) -> slot stays held; Ollama still works
+        wh_task = asyncio.create_task(
+            webhook_ssrf.validate_webhook_url_async(
+                "https://wh-block.example.com/hook",
+                allow_private_ips=False,
+                dns_timeout_seconds=0.15,
+                dns_max_concurrency=1,
+            )
+        )
+        assert await asyncio.to_thread(wh_entered.wait, 1.0)
+        with pytest.raises(BadRequestError, match="timed out"):
+            await wh_task
+
+        # Timed-out webhook thread is still running, so webhook pool remains full
+        with pytest.raises(BadRequestError, match="capacity exceeded"):
+            await webhook_ssrf.validate_webhook_url_async(
+                "https://wh-second.example.com/hook",
+                allow_private_ips=False,
+                dns_timeout_seconds=0.5,
+                dns_max_concurrency=1,
+            )
+
+        # Meanwhile, Audit Assistant / Ollama DNS succeeds independently
+        ollama_ok = await assistant_mod.validate_and_classify_ollama_endpoint_async(
+            "http://ollama-ok.local:11434",
+            dns_timeout_seconds=0.5,
+            dns_max_concurrency=1,
+        )
+        assert ollama_ok.pinned_ip == "127.0.0.1"
+        assert seen_threads["wh-block.example.com"] == "webhook-dns"
+        assert seen_threads["ollama-ok.local"] == "ollama-dns"
+
+        wh_release.set()
+        for _ in range(40):
+            if assistant_mod._dns_inflight_threads == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert assistant_mod._dns_inflight_threads == 0
+        assert assistant_mod._dns_inflight_by_pool == {}
+
+        # 2. Saturate Ollama DNS pool -> Webhook DNS still works independently
+        ol_task = asyncio.create_task(
+            assistant_mod.validate_and_classify_ollama_endpoint_async(
+                "http://ollama-block.local:11434",
+                dns_timeout_seconds=1.0,
+                dns_max_concurrency=1,
+            )
+        )
+        assert await asyncio.to_thread(ollama_entered.wait, 1.0)
+        with pytest.raises(assistant_mod.AuditAssistantPrivacyError, match="capacity exceeded"):
+            await assistant_mod.validate_and_classify_ollama_endpoint_async(
+                "http://ollama-second.local:11434",
+                dns_timeout_seconds=0.5,
+                dns_max_concurrency=1,
+            )
+
+        wh_ok = await webhook_ssrf.validate_webhook_url_async(
+            "https://wh-ok.example.com/hook",
+            allow_private_ips=False,
+            dns_timeout_seconds=0.5,
+            dns_max_concurrency=1,
+        )
+        assert wh_ok.pinned_ip == "93.184.216.34"
+        assert seen_threads["ollama-block.local"] == "ollama-dns"
+        assert seen_threads["wh-ok.example.com"] == "webhook-dns"
+
+        ollama_release.set()
+        await ol_task
+        assert assistant_mod._dns_inflight_threads == 0
+        assert assistant_mod._dns_inflight_by_pool == {}
+    finally:
+        wh_release.set()
+        ollama_release.set()
+
+
+async def test_webhook_slow_drip_response_hits_overall_deadline_and_closes_cleanly() -> None:
+    """Slow-dripping response headers hit the overall deadline and close the TCP socket."""
+    import time
+
+    from app.workflows.service import WorkflowService
+
+    server_saw_disconnect = asyncio.Event()
+
+    async def _slow_drip(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw_head = await reader.readuntil(b"\r\n\r\n")
+            hdrs: dict[str, str] = {}
+            for line in raw_head.decode("latin-1").split("\r\n")[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+            clen = int(hdrs.get("content-length", "0"))
+            if clen > 0:
+                await reader.readexactly(clen)
+            writer.write(b"HTTP/1.1 200 OK\r\n")
+            await writer.drain()
+            for i in range(40):
+                writer.write(f"X-Drip-{i}: a\r\n".encode("ascii"))
+                await writer.drain()
+                await asyncio.sleep(0.1)
+        except (ConnectionError, asyncio.IncompleteReadError):
+            server_saw_disconnect.set()
+        finally:
+            writer.close()
+
+    srv = await asyncio.start_server(_slow_drip, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    try:
+        drip_target = webhook_ssrf.ValidatedWebhookTarget(
+            original_url=f"http://drip.example.com:{port}/drip",
+            pinned_url=f"http://127.0.0.1:{port}/drip",
+            host_header=f"drip.example.com:{port}",
+            sni_hostname="drip.example.com",
+            resolved_ips=("127.0.0.1",),
+            pinned_ip="127.0.0.1",
+        )
+        t0 = time.monotonic()
+        status_code, ok, err, outcome = await WorkflowService._post_signed_webhook(
+            validated_target=drip_target,
+            payload={"drip": True},
+            secret_key="test-secret-key-at-least-thirty-two-chars-long",
+            delivery_key="deliv-drip-1",
+            total_timeout_seconds=0.5,
+        )
+        elapsed = time.monotonic() - t0
+        assert status_code is None
+        assert ok is False
+        assert outcome == "ambiguous_timeout"
+        assert err is not None and "deadline" in err.lower()
+        assert elapsed < 1.5
+        await asyncio.wait_for(server_saw_disconnect.wait(), timeout=2.0)
+    finally:
+        srv.close()
+        await srv.wait_closed()

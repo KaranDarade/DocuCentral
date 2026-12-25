@@ -1,6 +1,7 @@
 """Application settings loaded from environment variables."""
 
 import ipaddress
+import math
 from functools import lru_cache
 from urllib.parse import unquote, urlparse
 
@@ -134,7 +135,10 @@ class Settings(BaseSettings):
     openai_embed_model: str = "text-embedding-3-small"
     extraction_review_confidence_threshold: float = 0.80
     rag_embedding_dim: int = 768
+    outbound_webhooks_enabled: bool = False
     webhook_allow_private_ips: bool = False
+    webhook_dns_timeout_seconds: float = 3.0
+    webhook_dns_max_concurrency: int = 8
     ai_json_max_response_bytes: int = 262_144
     ai_cloud_trust_env: bool = True
 
@@ -352,10 +356,29 @@ class Settings(BaseSettings):
             raise ValueError("AUDIT_ASSISTANT_RATE_LIMIT_WINDOW_SECONDS must be at least 1.")
         if self.audit_assistant_timeout_seconds < 1.0:
             raise ValueError("AUDIT_ASSISTANT_TIMEOUT_SECONDS must be at least 1.0.")
-        if self.audit_assistant_dns_timeout_seconds <= 0.0:
-            raise ValueError("AUDIT_ASSISTANT_DNS_TIMEOUT_SECONDS must be > 0.")
-        if self.audit_assistant_dns_max_concurrency < 1:
-            raise ValueError("AUDIT_ASSISTANT_DNS_MAX_CONCURRENCY must be at least 1.")
+        if (
+            not math.isfinite(self.audit_assistant_dns_timeout_seconds)
+            or self.audit_assistant_dns_timeout_seconds <= 0.0
+            or self.audit_assistant_dns_timeout_seconds > 30.0
+        ):
+            raise ValueError(
+                "AUDIT_ASSISTANT_DNS_TIMEOUT_SECONDS must be a finite number > 0 and <= 30.0."
+            )
+        if (
+            self.audit_assistant_dns_max_concurrency < 1
+            or self.audit_assistant_dns_max_concurrency > 16
+        ):
+            raise ValueError(
+                "AUDIT_ASSISTANT_DNS_MAX_CONCURRENCY must be an integer between 1 and 16."
+            )
+        if (
+            not math.isfinite(self.webhook_dns_timeout_seconds)
+            or self.webhook_dns_timeout_seconds <= 0.0
+            or self.webhook_dns_timeout_seconds > 30.0
+        ):
+            raise ValueError("WEBHOOK_DNS_TIMEOUT_SECONDS must be a finite number > 0 and <= 30.0.")
+        if self.webhook_dns_max_concurrency < 1 or self.webhook_dns_max_concurrency > 16:
+            raise ValueError("WEBHOOK_DNS_MAX_CONCURRENCY must be an integer between 1 and 16.")
         if self.ai_json_max_response_bytes < 1024 or self.ai_json_max_response_bytes > 10_485_760:
             raise ValueError("AI_JSON_MAX_RESPONSE_BYTES must be between 1024 and 10485760 bytes.")
         if self.audit_assistant_max_lookback_days < 1:

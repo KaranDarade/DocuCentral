@@ -40,6 +40,7 @@ def _valid_staging_env() -> dict[str, str]:
         "DEBUG",
         "SESSION_COOKIE_SECURE",
         "TRUST_PROXY_HEADERS",
+        "OUTBOUND_WEBHOOKS_ENABLED",
         "WEBHOOK_ALLOW_PRIVATE_IPS",
         "S3_BUCKET",
         "SMTP_HOST",
@@ -148,6 +149,9 @@ def main() -> int:
             return 1
         if str(svc_env.get("WEBHOOK_ALLOW_PRIVATE_IPS")).lower() != "false":
             print(f"FAIL: {svc_name} WEBHOOK_ALLOW_PRIVATE_IPS is not false", file=sys.stderr)
+            return 1
+        if str(svc_env.get("OUTBOUND_WEBHOOKS_ENABLED", "false")).lower() != "false":
+            print(f"FAIL: {svc_name} OUTBOUND_WEBHOOKS_ENABLED must default to false in staging", file=sys.stderr)
             return 1
         if svc_env.get("DEV_OUTBOX_PROXY_SECRET", "") != "":
             print(f"FAIL: {svc_name} DEV_OUTBOX_PROXY_SECRET must be empty in staging", file=sys.stderr)

@@ -51,6 +51,7 @@ def get_test_settings() -> Settings:
         session_cookie_secure=False,
         cors_origins=["http://localhost:3000"],
         local_storage_dir=str(_TEST_STORAGE_DIR),
+        outbound_webhooks_enabled=True,
     )
 
 

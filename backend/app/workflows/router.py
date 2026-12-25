@@ -13,11 +13,11 @@ from app.audit.service import AuditService
 from app.auth.schemas import MessageResponse
 from app.core.config import Settings, get_settings
 from app.core.dependencies import OrgContext, get_db, require_permission
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import BadRequestError, NotFoundError
 from app.organizations.permissions import Permission
 from app.workflows.models import WorkflowRule
 from app.workflows.service import WorkflowService
-from app.workflows.ssrf import validate_webhook_url
+from app.workflows.ssrf import validate_webhook_url_async
 
 router = APIRouter(prefix="/workflows", tags=["workflows"])
 
@@ -89,6 +89,25 @@ class WebhookDeliveryResponse(BaseModel):
     created_at: datetime
 
 
+async def _validate_webhook_actions(
+    actions_json: list[dict[str, object]],
+    *,
+    settings: Settings,
+) -> None:
+    webhook_actions = [a for a in actions_json if a.get("type") == "webhook"]
+    if not webhook_actions:
+        return
+    if not settings.outbound_webhooks_enabled:
+        raise BadRequestError("Outbound webhooks are disabled in this environment.")
+    for action in webhook_actions:
+        await validate_webhook_url_async(
+            str(action.get("url", "")),
+            allow_private_ips=settings.webhook_allow_private_ips,
+            dns_timeout_seconds=settings.webhook_dns_timeout_seconds,
+            dns_max_concurrency=settings.webhook_dns_max_concurrency,
+        )
+
+
 @router.get("", response_model=list[WorkflowRuleResponse])
 async def list_workflow_rules(
     ctx: OrgContext = Depends(require_permission(Permission.ORG_READ)),
@@ -105,12 +124,7 @@ async def create_workflow_rule(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> WorkflowRuleResponse:
-    for action in payload.actions_json:
-        if action.get("type") == "webhook":
-            validate_webhook_url(
-                str(action.get("url", "")),
-                allow_private_ips=settings.webhook_allow_private_ips,
-            )
+    await _validate_webhook_actions(payload.actions_json, settings=settings)
 
     rule = WorkflowRule(
         organization_id=ctx.organization.id,
@@ -144,6 +158,9 @@ async def update_workflow_rule(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> WorkflowRuleResponse:
+    if payload.actions_json is not None:
+        await _validate_webhook_actions(payload.actions_json, settings=settings)
+
     rule = (
         await db.execute(
             select(WorkflowRule).where(
@@ -153,13 +170,11 @@ async def update_workflow_rule(
     ).scalar_one_or_none()
     if rule is None:
         raise NotFoundError("Workflow rule not found.")
+    if payload.actions_json is None and payload.is_active is True:
+        has_webhook = any(a.get("type") == "webhook" for a in (rule.actions_json or []))
+        if has_webhook and not settings.outbound_webhooks_enabled:
+            raise BadRequestError("Outbound webhooks are disabled in this environment.")
     if payload.actions_json is not None:
-        for action in payload.actions_json:
-            if action.get("type") == "webhook":
-                validate_webhook_url(
-                    str(action.get("url", "")),
-                    allow_private_ips=settings.webhook_allow_private_ips,
-                )
         rule.actions_json = payload.actions_json
     if payload.is_active is not None:
         rule.is_active = payload.is_active
