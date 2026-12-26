@@ -142,20 +142,10 @@ Resources:
           CidrIp: 0.0.0.0/0
           Description: HTTP ACME HTTP-01 challenge and HTTPS redirect
         - IpProtocol: tcp
-          FromPort: 80
-          ToPort: 80
-          CidrIpv6: "::/0"
-          Description: HTTP IPv6 ACME HTTP-01 challenge and HTTPS redirect
-        - IpProtocol: tcp
           FromPort: 443
           ToPort: 443
           CidrIp: 0.0.0.0/0
           Description: HTTPS reverse proxy (Caddy)
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          CidrIpv6: "::/0"
-          Description: HTTPS IPv6 reverse proxy (Caddy)
       # Outbound remains unrestricted for SSM endpoints, S3, Let's Encrypt, DuckDNS, and Ubuntu apt HTTP/HTTPS mirrors.
       SecurityGroupEgress:
         - IpProtocol: "-1"
