@@ -63,10 +63,11 @@ Confirm in **AWS Console → `ap-southeast-2` (Sydney)** without upgrading from 
    ```
 3. **Bootstrap Ubuntu 24.04 host:**
    ```bash
-   sudo git clone https://github.com/KaranDarade/DocuCentral.git /opt/docucentral
+   sudo git clone --branch feat/aws-staging-deploy https://github.com/KaranDarade/DocuCentral.git /opt/docucentral
    cd /opt/docucentral
    sudo bash deploy/scripts/aws-ec2-bootstrap.sh
    ```
+   *(Switch to `main` after `feat/aws-staging-deploy` is merged.)*
    (Verifies non-overlapping CIDRs via IMDSv2 + `ip -4 route show`, installs Docker + Compose `>= 2.24.4` + AWS CLI v2, creates `2 GB` swapfile, installs persistent `DOCUCENTRAL-IMDS` IPv4/IPv6 firewall rules with `PartOf=docker.service`, and installs DuckDNS boot sync.)
 4. **Configure DuckDNS (free dynamic DNS):**
    - Edit `/etc/docucentral/duckdns.env` (`chmod 600`) with your subdomain and token (never commit or share).
@@ -94,10 +95,13 @@ Confirm in **AWS Console → `ap-southeast-2` (Sydney)** without upgrading from 
    ```bash
    python3 deploy/scripts/check-staging-compose.py
    python3 deploy/scripts/check-aws-compose.py --check-host-routes
+   docker compose -f docker-compose.yml -f docker-compose.staging.yml -f docker-compose.aws.yml config --quiet
    ```
+   *(Note: `check-aws-compose.py` validates synthetic test values, not `/opt/docucentral/.env`. The `docker compose ... config --quiet` command validates the real `/opt/docucentral/.env` configuration without printing secrets.)*
 7. **Sequential image build (prevents OOM during `pnpm build` + Python installs):**
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.staging.yml -f docker-compose.aws.yml build backend
+   docker compose -f docker-compose.yml -f docker-compose.staging.yml -f docker-compose.aws.yml build worker
    docker compose -f docker-compose.yml -f docker-compose.staging.yml -f docker-compose.aws.yml build frontend
    ```
 8. **Start database first, then application services:**
