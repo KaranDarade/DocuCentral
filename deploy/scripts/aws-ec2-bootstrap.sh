@@ -237,8 +237,21 @@ iptables -A "\${NEW_V4}" -s "\${BACKEND_EDGE_IP}/32" -d 169.254.169.254/32 -j RE
 iptables -A "\${NEW_V4}" -s "\${WORKER_APP_IP}/32" -d 169.254.169.254/32 -j RETURN
 iptables -A "\${NEW_V4}" -d 169.254.169.254/32 -j DROP
 
+# Remove duplicate jumps to target chain at positions > 1 (reverse order keeps indices stable
+# and never removes the live rule at position 1).
+dedupe_jump() {
+  local cmd="\$1"
+  local chain="\$2"
+  local nums
+  nums="\$("\$cmd" -L DOCKER-USER --line-numbers -n | awk -v target="\$chain" '\$1 ~ /^[0-9]+\$/ && \$1 > 1 && \$2 == target { print \$1 }' | sort -rn)"
+  for num in \$nums; do
+    "\$cmd" -D DOCKER-USER "\$num"
+  done
+}
+
 # Activate fully populated NEW_V4 at position 1 BEFORE unlinking OLD_V4 (zero gap)
 iptables -I DOCKER-USER 1 -j "\${NEW_V4}"
+dedupe_jump iptables "\${NEW_V4}"
 while iptables -C DOCKER-USER -j "\${OLD_V4}" 2>/dev/null; do
   iptables -D DOCKER-USER -j "\${OLD_V4}"
 done
@@ -264,6 +277,7 @@ if command -v ip6tables >/dev/null 2>&1 && ip6tables -L DOCKER-USER -n >/dev/nul
   ip6tables -F "\${NEW_V6}"
   ip6tables -A "\${NEW_V6}" -d fd00:ec2::254/128 -j DROP
   ip6tables -I DOCKER-USER 1 -j "\${NEW_V6}"
+  dedupe_jump ip6tables "\${NEW_V6}"
   while ip6tables -C DOCKER-USER -j "\${OLD_V6}" 2>/dev/null; do
     ip6tables -D DOCKER-USER -j "\${OLD_V6}"
   done
