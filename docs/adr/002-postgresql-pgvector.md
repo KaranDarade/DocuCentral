@@ -1,6 +1,7 @@
 # ADR-002: PostgreSQL 18 + pgvector as Unified Data & Vector Store
 
-- **Status:** Accepted (Phase 1 Schema Implemented; Vector Columns Planned for Phase 5)
+- **Status:** Accepted (Implemented)
 - **Context:** DocuCentral requires ACID relational storage, Row-Level Security (RLS), transactional job queueing, and future dense vector similarity search.
 - **Decision:** Use PostgreSQL (`pgvector/pgvector:pg18` in Docker/CI) rather than adding a separate vector database (Qdrant, Pinecone, Weaviate).
-- **Consequences:** Eliminates cross-store synchronization bugs and honors the 8 GB RAM constraint. Tenant isolation (`FORCE ROW LEVEL SECURITY`) will apply uniformly to vector embeddings in Phase 5. Note: Local Windows PostgreSQL installs without compiled `pgvector` skip `CREATE EXTENSION vector` in Phase 1; Docker/CI uses `pgvector/pgvector:pg18`.
+- **Consequences:** Eliminates cross-store synchronization bugs and honors the 8 GB RAM constraint. Tenant isolation (`FORCE ROW LEVEL SECURITY`) applies uniformly to vector embeddings. Note: Local Windows PostgreSQL installs without compiled `pgvector` skip `CREATE EXTENSION vector` in migration `0001`; Docker/CI uses `pgvector/pgvector:pg18`.
+- **Implementation Notes (at `b017f75`):** Implemented in `0005_rag_workflows_eval.py` via `document_chunks.embedding vector(768)` with HNSW cosine index (`idx_chunks_embedding_hnsw`) and stored `tsvector` GIN index (`idx_chunks_search_vector`) under `FORCE ROW LEVEL SECURITY`, plus an `embedding_arr DOUBLE PRECISION[]` fallback when `pgvector` is not installed. Migration `0001_phase1_foundation.py` runs `CREATE EXTENSION IF NOT EXISTS vector;` only if `vector` is in `pg_available_extensions`; on non-superuser migrator setups where `pgvector` is available, a DBA must pre-provision `CREATE EXTENSION IF NOT EXISTS vector;` first (done automatically in `docker/init-roles.sh` and CI).

@@ -1,10 +1,58 @@
 # DocuCentral — Master End-to-End Build Status
 
-**Branch:** `feature/phase-3-ai-audit-assistant`
+**Branch:** `main`
+**Commit Baseline:** `b017f75ef1133e903b1ef906cae90b0d181ff471` (`b017f75`, `2026-12-25`)
+**Latest Merged PR:** PR #11 (`fix/portfolio-demo-security-hardening`)
 **Repository:** https://github.com/KaranDarade/DocuCentral
-**Updated:** 2026-12-14
+**Updated:** 2026-12-25
 
-## Stage Tracker
+> **Project Context:** DocuCentral is an **interview and portfolio demonstration** platform operating on synthetic documents only — not a commercial production SaaS handling real customer documents.
+>
+> **CI Provenance Note:** Remote GitHub Actions CI was previously reported passing at `b017f75`; however, `gh` CLI is not installed in this local maintenance environment, so remote GitHub Actions run status at `b017f75` could not be independently re-queried from this workstation.
+
+## Merged Pull Request Ledger (PRs #1–#11)
+
+| PR | Merge SHA | Date | Branch / Scope | Key Deliverables |
+| :--- | :--- | :--- | :--- | :--- |
+| PR #1 | `e325dd5` | 2026-12-12 | `feature/phase-1-foundation` | Complete platform foundation (Stages 0–11): auth/RBAC, invites, storage/uploads, parsers/OCR, extraction/validation, HITL review, custom `pgvector` hybrid RAG, workflows/webhooks/notifications, AI Ops 70/30 eval/calibration, responsive UI, staging blueprints |
+| PR #2 | `659eb11` | 2026-12-12 | `feature/phase-2-audit-org` | Audit immutability triggers (`0007`), detailed audit & personal activity views, org lifecycle & execution leases, dev email outbox proxy |
+| PR #3 | `ae1275f` | 2026-12-16 | `feature/phase-3-ai-audit-assistant` | AI Audit Assistant (`0008` lease kind), DNS-pinned `PinnedIPTransport`, two-stage intent/explanation service, `/audit` accessible tabs, provider/DNS hardening, `pgvector` test provisioning |
+| PR #4 | `ad7fe36` | 2026-12-17 | `feat/password-reset-email` | Password reset SMTP flow, anti-enumeration generic responses, frontend reset confirmation, dedicated Playwright E2E spec |
+| PR #5 | `7f0232d` | 2026-12-17 | `fix/worker-dead-letter-document-status` | `JobWorker.fail_job` restricts document failure updates to document-pipeline job types (isolating webhook/workflow dead-letters) |
+| PR #6 | `6fb6cf2` | 2026-12-17 | `fix/archive-worker-race-guards` | Archive-vs-worker race guards across parsing/extraction/RAG, parent-first `documents -> processing_jobs` lock ordering, `StaleLeaseError` classification, isolated child handler tasks, heartbeat cancellation classification |
+| PR #7 | `81641e9` | 2026-12-17 | `fix/phase-4a-2b-rag-integrity` | RAG chunking/version isolation, transactional empty re-index cleanup, Option A zero-hit abstention (`generation_skipped: true`), case-insensitive citation marker validation |
+| PR #8 | `a3a3e88` | 2026-12-21 | `fix/phase-4b-workstream-1-runtime-boundaries` | Production config fail-closed hardening, trusted proxy CIDR pinning, runtime API boundary guards |
+| PR #9 | `fc2565b` | 2026-12-21 | `fix/phase-4b-workstream-2-auth-org` | Auth/session & org lifecycle concurrency lock ordering (`switch_organization`, `accept_invite`, `login`, password reset), SMTP TLS verification |
+| PR #10 | `c1da003` | 2026-12-22 | `fix/phase-4b-workstream-3-storage-parsing-workers` | Streaming storage/upload bounds, PDF/parsing guards, cross-platform SIGTERM test fix, responsive UI audit & `responsive.spec.ts`, Option 1 tab-session `BroadcastChannel` & multi-tab logout, temporary Pillow `CVE-2026-137940` `pip-audit` ignore |
+| PR #11 | `b017f75` | 2026-12-25 | `fix/portfolio-demo-security-hardening` | Webhook SSRF hardening (`PinnedIPTransport` reuse, CGNAT/NAT64/IPv4-mapped IPv6 blocking, `trust_env=False`, `follow_redirects=False`, `15.0s` overall deadline, isolated DNS pools, finite bounded DNS timeouts/concurrency), `OUTBOUND_WEBHOOKS_ENABLED=false` kill-switch, Next.js production CSP & security headers excluding `/api/*` |
+
+## Current Architecture Summary (at `b017f75`)
+
+- **Backend Modular Monolith (`15` packages under `backend/app/`):** `ai`, `audit`, `auth`, `core`, `documents`, `eval`, `extraction`, `notifications`, `organizations`, `parsing`, `processing`, `rag`, `reviews`, `storage`, `workflows`, plus standalone worker (`python -m app.processing.worker`).
+- **Database & Tenant Isolation:** PostgreSQL 18 + `pgvector` (with `embedding_arr` fallback when `vector` is absent locally), `8` Alembic migrations (`0001`–`0008`), `4` least-privilege roles (`docucentral_migrator`, `docucentral_app`, `docucentral_worker`, `docucentral_queue_definer`), **`26` `FORCE ROW LEVEL SECURITY` tenant-scoped tables** (`4` in `0001`, `1` in `0002`, `3` in `0003`, `6` in `0004`, `11` in `0005`, `1` in `0007`), **`6` `SECURITY DEFINER` control-plane functions** (`claim_next_jobs`, `reap_expired_jobs`, `claim_expired_upload_intents`, `reap_stuck_upload_intents`, `cleanup_expired_auth_and_queue_data`, `resolve_organization_invite`), and `audit_events` immutability triggers (`0007`).
+- **Background Processing & Reliability:** `SKIP LOCKED` claims, leases, monotonic fencing tokens, 365-day idempotency tombstones, dead-letter document-status isolation (PR #5), archive-vs-worker race guards & parent-first lock ordering (PR #6), isolated child handler tasks with cancellation classification & `worker_handler_cleanup_failed` logging, and cross-platform SIGTERM handling (PR #10).
+- **Documents, Storage, Parsing & HITL Review:** Two-phase TX1/TX2 `upload_intents` lifecycle, `LocalStorageBackend` & `S3StorageBackend` (streaming multipart `put_stream`, lazy `open_stream`, blank/whitespace-to-`None` normalization in `__init__` for keyless IAM role auth), seekable `validate_ooxml_archive` checks, permissive parsers + lazy `rapidocr-onnxruntime` (`158.94 MB` peak RSS benchmark), deterministic validation, and side-by-side HITL review workspace.
+- **Hybrid RAG & AI Audit Assistant:** Custom `pgvector` HNSW (`iterative_scan`) + FTS hybrid search, embedding-space metadata stamping & `app.rag.reindex`, version isolation, empty re-index cleanup, Option A zero-hit abstention (`generation_skipped: true`), case-insensitive citation marker validation (PR #7), creator-private conversations, and Phase 3 Admin-only two-stage AI Audit Assistant (`audit_assistant` lease kind, `PinnedIPTransport`, zero-PII `audit.assistant_queried`, process-local `15/60s` limiter).
+- **Workflows, Webhooks & Security Headers:** Async `deliver_webhook` jobs with HMAC signing, `OUTBOUND_WEBHOOKS_ENABLED=false` kill-switch, `WEBHOOK_ALLOW_PRIVATE_IPS=false`, `PinnedIPTransport` DNS-rebinding pinning, strict IP/URL blocking, `15.0s` overall delivery deadline, bounded per-subsystem DNS pools (PR #11), and Next.js production CSP/security headers on `/((?!api(?:/|$)).*)` leaving `/api/v1/documents/{id}/download?inline=true` (`sandbox` CSP + `SAMEORIGIN`) intact.
+- **Auth, Sessions & Password Reset:** Argon2id password hashing, `HttpOnly; SameSite=Lax` cookies (`Secure` in prod), `X-Requested-With` CSRF protection, org-membership advisory lock ordering & SMTP TLS verification (PR #9), anti-enumeration password reset with SMTP delivery (PR #4), and Option 1 tab-session `BroadcastChannel` handling with multi-tab logout (PR #10).
+- **Frontend & Test Inventory:** `20` Next.js 15 App Router pages (including `/overview`, `/documents`, `/reviews`, `/chat`, `/workflows`, `/notifications`, `/activity`, `/ai-ops`, `/team`, `/audit`, `/settings`, `/login`, `/register`, `/forgot-password`, `/reset-password`, `/accept-invite`, `/dev/outbox`), **`199` collected backend Pytest tests** (`24` files, including the new S3 keyless-IAM regression test), **`12` frontend Vitest files**, and **`10` Playwright E2E specs** (`3` files: `docucentral.spec.ts`, `password-reset.spec.ts`, `responsive.spec.ts`).
+
+## Verification Status Matrix (Distinguishing Evidence Levels)
+
+| Capability | 1. Implemented in Codebase | 2. Verified by Automated Tests / CI | 3. Historically Live-Verified (Local) | 4. Still Pending |
+| :--- | :---: | :---: | :---: | :--- |
+| Core platform, RBAC, 4-role DB & 26-table RLS | Yes | Yes (DB tests in CI; **blocked locally** on `2026-12-25` due to missing test DB credentials on port `5432`) | Local Postgres 18 runs recorded pre-PR #4 (`2026-12-03`, `2026-12-14`) | Live remote PostgreSQL deployment |
+| Storage, `upload_intents`, OOXML & `S3StorageBackend` | Yes | Yes (`4` S3 unit tests incl. keyless IAM normalization passed locally `--noconftest` on `2026-12-25`; full DB upload suite in CI) | Local disk storage + `pg_dump`/`pg_restore` + `recovery --verify-checksums` (`2026-12-03`) | **Live AWS S3 bucket & EC2 IAM instance-profile verification** |
+| Parsing, RapidOCR & extraction/HITL review | Yes | Yes (in CI & prior local runs) | Synthetic 10-file corpus, RapidOCR & `158.94 MB` peak RSS benchmark (`2026-12-03`) | Remote Linux container memory verification |
+| Hybrid RAG (`pgvector` + FTS), citations & PR #7 hardening | Yes | Yes (real `pgvector` HNSW in CI; `embedding_arr` fallback on Windows) | Local Ollama `qwen3:4b` + `nomic-embed-text:latest` (`2026-12-03`) | **Live Gemini / OpenAI embedding & generation APIs** |
+| AI Audit Assistant (Phase 3) | Yes | Yes (`test_pr3_*`, `pr3-audit-assistant.test.tsx`, E2E spec in CI) | Local deterministic E2E recorded `2026-12-14` | Live external AI provider (gated behind `AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI=false`); shared multi-instance rate limiter |
+| Password reset, auth lock ordering & tab sessions (PR #4, #9, #10) | Yes | Yes (unit/E2E specs in CI; local DB tests blocked `2026-12-25`) | PR #2 Stage 4 dev outbox boundary E2E only (`2026-12-14`); PR #4/#9/#10 flows are not covered by that run | **Live external SMTP relay delivery** |
+| Webhook SSRF hardening & kill-switch (PR #11) | Yes | Yes (`test_hardening_rag_ai_webhooks.py`, `check-staging-compose.py`) | — | Live external webhook delivery (intentionally disabled via `OUTBOUND_WEBHOOKS_ENABLED=false` for portfolio demo) |
+| Frontend security headers & CSP (PR #11) | Yes | Yes (`next-security-headers.test.ts`, Playwright header spec) | — | Add frontend header checks directly to `deploy/scripts/staging-smoke.sh` (optional) |
+| Backend lint, format, Mypy & Pillow audit | Yes | Local `2026-12-25`: `ruff check` PASS, `ruff format --check` (`116` files) PASS, `mypy app` (`90` files) PASS | — | Upgrade Pillow to `13.1.0` when released to remove temporary `--ignore-vuln CVE-2026-137940` in CI |
+| Remote staging / AWS deployment | Generic Compose/Caddy only | `docker compose config` & `check-staging-compose.py` in CI | — | **AWS overlay (`docker-compose.aws.yml`), CloudFormation, EC2/S3 provisioning, TLS live smoke test** |
+
+## Historical Stage Tracker (Pre-PR #3 through Phase 3 Stage 4)
 
 | Stage | Scope | Status | Verification |
 | --- | --- | --- | --- |

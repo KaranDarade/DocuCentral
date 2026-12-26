@@ -1,0 +1,112 @@
+# AWS Free Plan Single-Host Staging Overlay (ap-southeast-2 / m7i-flex.large)
+# Requires Docker Compose >= 2.24.4 (for `!reset` inherited from docker-compose.staging.yml).
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.staging.yml -f docker-compose.aws.yml up -d
+#
+# Memory caps below total 6,144 MiB (6.0 GiB) across the 5 containers.
+# IMPORTANT: These are configured cgroup limits, NOT evidence of runtime capacity.
+# Build images sequentially (`build backend`, then `build frontend`) and verify swap/OOM
+# behavior under synthetic load during deployment acceptance.
+
+services:
+  db:
+    networks:
+      default:
+        ipv4_address: ${AWS_DB_IP:-10.250.0.10}
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+
+  backend:
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/ready')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      SESSION_COOKIE_SECURE: "true"
+      TRUST_PROXY_HEADERS: "true"
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-["172.30.0.2/32"]}
+      STORAGE_BACKEND: s3
+      S3_REGION: ${S3_REGION:-ap-southeast-2}
+      S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET to the private ap-southeast-2 staging bucket name}
+      # Keyless EC2 IAM instance-profile auth: keep all three blank (never store static keys in .env).
+      S3_ENDPOINT_URL: ""
+      S3_ACCESS_KEY_ID: ""
+      S3_SECRET_ACCESS_KEY: ""
+      OUTBOUND_WEBHOOKS_ENABLED: "false"
+      WEBHOOK_ALLOW_PRIVATE_IPS: "false"
+      AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI: "false"
+      AI_PROVIDER: ${AI_PROVIDER:-deterministic}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-deterministic}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
+      DEV_OUTBOX_PROXY_SECRET: ""
+      DEV_OUTBOX_TRUSTED_CIDRS: ""
+    networks:
+      default:
+        ipv4_address: ${AWS_BACKEND_IP:-10.250.0.11}
+      edge_proxy:
+        ipv4_address: ${AWS_BACKEND_EDGE_IP:-172.30.0.3}
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+
+  worker:
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      SESSION_COOKIE_SECURE: "true"
+      TRUST_PROXY_HEADERS: "true"
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-["172.30.0.2/32"]}
+      WORKER_MAX_CONCURRENT_JOBS: "1"
+      STORAGE_BACKEND: s3
+      S3_REGION: ${S3_REGION:-ap-southeast-2}
+      S3_BUCKET: ${S3_BUCKET:?Set S3_BUCKET to the private ap-southeast-2 staging bucket name}
+      # Keyless EC2 IAM instance-profile auth: keep all three blank (never store static keys in .env).
+      S3_ENDPOINT_URL: ""
+      S3_ACCESS_KEY_ID: ""
+      S3_SECRET_ACCESS_KEY: ""
+      OUTBOUND_WEBHOOKS_ENABLED: "false"
+      WEBHOOK_ALLOW_PRIVATE_IPS: "false"
+      AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI: "false"
+      AI_PROVIDER: ${AI_PROVIDER:-deterministic}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-deterministic}
+      EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
+      DEV_OUTBOX_PROXY_SECRET: ""
+      DEV_OUTBOX_TRUSTED_CIDRS: ""
+    networks:
+      default:
+        ipv4_address: ${AWS_WORKER_IP:-10.250.0.12}
+    deploy:
+      resources:
+        limits:
+          memory: 2048M
+
+  frontend:
+    networks:
+      default:
+        ipv4_address: ${AWS_FRONTEND_IP:-10.250.0.13}
+      edge_proxy:
+        ipv4_address: ${AWS_FRONTEND_EDGE_IP:-172.30.0.4}
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+
+  proxy:
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+networks:
+  default:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${AWS_DOCKER_APP_SUBNET:-10.250.0.0/24}
