@@ -461,8 +461,8 @@ PYEOF
 
 if [ "$IS_PRIMARY_REPLACE" = "true" ]; then
   echo "[6/6] Stopping backend & worker, swapping databases, and verifying /health/ready..."
-  docker compose "${COMPOSE_ARGS[@]}" stop backend worker
   SERVICES_STOPPED="1"
+  docker compose "${COMPOSE_ARGS[@]}" stop backend worker
 
   terminate_db_sessions "$PRIMARY_DB"
   terminate_db_sessions "$STAGE_DB"
