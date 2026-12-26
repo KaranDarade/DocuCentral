@@ -1,0 +1,279 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  DocuCentral AWS Free Plan single-host staging infrastructure (ap-southeast-2 / Sydney).
+  Provisions a private encrypted S3 bucket (versioned + lifecycle rules + TLS-only policy),
+  least-privilege EC2 IAM role/instance profile (CAPABILITY_IAM only), Security Group
+  allowing inbound TCP 80/443 only (zero SSH/DB/app ports), and an m7i-flex.large EC2
+  instance enforcing IMDSv2 (HopLimit=2) with encrypted gp3 EBS.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Existing VPC ID in the deployment region (e.g., ap-southeast-2 Default VPC).
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet ID in the selected VPC (auto-assigns Public IPv4; no Elastic IP).
+  BucketNamePrefix:
+    Type: String
+    Default: docucentral-staging
+    AllowedPattern: "^[a-z0-9][a-z0-9-]{1,33}[a-z0-9]$"
+    ConstraintDescription: Lowercase alphanumeric and hyphens only (3-35 chars so <prefix>-<12-digit-account>-ap-southeast-2 fits S3's 63-char limit).
+    Description: Prefix for the unique private S3 bucket name (<prefix>-<account-id>-<region>; max 35 chars for ap-southeast-2).
+  InstanceType:
+    Type: String
+    Default: m7i-flex.large
+    AllowedValues:
+      - m7i-flex.large
+    Description: Target EC2 instance type (2 vCPU, 8 GiB RAM).
+  VolumeSizeGb:
+    Type: Number
+    Default: 40
+    MinValue: 30
+    MaxValue: 60
+    Description: Encrypted gp3 root volume size in GiB.
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id
+    Description: Ubuntu Server 24.04 LTS x86_64 AMI resolved via SSM Parameter Store.
+  PreserveRootVolume:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: If true, sets DeleteOnTermination=false on the root EBS volume.
+  EnvironmentTag:
+    Type: String
+    Default: staging-portfolio
+    Description: Value for the Environment tag applied to created resources.
+
+Conditions:
+  KeepRootVolume: !Equals [!Ref PreserveRootVolume, "true"]
+
+Resources:
+  StagingBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${BucketNamePrefix}-${AWS::AccountId}-${AWS::Region}"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      # Versioned-bucket lifecycle semantics:
+      # - ExpirationInDays adds a delete marker (logical expiration, NOT immediate physical removal).
+      # - NoncurrentVersionExpiration removes prior versions N days AFTER they become noncurrent.
+      #   A backup uploaded on Day 0 therefore typically persists ~14+ days before async S3 sweep.
+      # - ExpiredObjectDeleteMarker MUST be in its own separate rule (AWS S3 requirement).
+      LifecycleConfiguration:
+        Rules:
+          - Id: BackupsExpireCurrent7d
+            Status: Enabled
+            Prefix: backups/
+            ExpirationInDays: 7
+          - Id: BackupsExpireNoncurrent7d
+            Status: Enabled
+            Prefix: backups/
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+          - Id: BackupsCleanupExpiredDeleteMarkers
+            Status: Enabled
+            Prefix: backups/
+            ExpiredObjectDeleteMarker: true
+          - Id: BackupsAbortIncompleteMultipart7d
+            Status: Enabled
+            Prefix: backups/
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: OrgsExpireNoncurrent30d
+            Status: Enabled
+            Prefix: orgs/
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+          - Id: OrgsAbortIncompleteMultipart7d
+            Status: Enabled
+            Prefix: orgs/
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      Tags:
+        - Key: Project
+          Value: DocuCentral
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  StagingBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StagingBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt StagingBucket.Arn
+              - !Sub "${StagingBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  StagingSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: DocuCentral staging SG (inbound TCP 80 and 443 only; zero SSH/DB/app ports)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP ACME HTTP-01 challenge and HTTPS redirect
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIpv6: "::/0"
+          Description: HTTP IPv6 ACME HTTP-01 challenge and HTTPS redirect
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS reverse proxy (Caddy)
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIpv6: "::/0"
+          Description: HTTPS IPv6 reverse proxy (Caddy)
+      # Outbound remains unrestricted for SSM endpoints, S3, Let's Encrypt, DuckDNS, and Ubuntu apt HTTP/HTTPS mirrors.
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+          Description: Outbound traffic for SSM, S3, DuckDNS, ACME, and OS updates
+      Tags:
+        - Key: Project
+          Value: DocuCentral
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  # Auto-generated role name requires CAPABILITY_IAM only (avoids CAPABILITY_NAMED_IAM).
+  StagingInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: DocuCentralStagingS3LeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # s3:ListBucket is intentionally scoped to this single dedicated bucket ARN
+              # WITHOUT an s3:prefix condition because AWS S3 checks unrestricted ListBucket
+              # during head_object/get_object on missing keys to return 404 (NoSuchKey) instead
+              # of 403 (AccessDenied). In DocuCentral's _map_s3_error(), 403 maps to HTTP 503
+              # storage_unavailable instead of HTTP 404 not_found.
+              - Sid: S3BucketListAndLocation
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource: !GetAtt StagingBucket.Arn
+              - Sid: S3ObjectReadWriteMultipart
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:AbortMultipartUpload
+                Resource: !Sub "${StagingBucket.Arn}/*"
+              # Restrict deletion strictly to document artifacts under orgs/*.
+              # backups/* has NO s3:DeleteObject and NO s3:DeleteObjectVersion permission.
+              # Note: s3:PutObject can still overwrite a backup key (creating a new version),
+              # so backups are NOT WORM-immutable; prior versions remain until lifecycle expiry.
+              - Sid: S3OrgObjectsDeleteOnly
+                Effect: Allow
+                Action:
+                  - s3:DeleteObject
+                Resource: !Sub "${StagingBucket.Arn}/orgs/*"
+      Tags:
+        - Key: Project
+          Value: DocuCentral
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+  StagingInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref StagingInstanceRole
+
+  StagingEC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref AmiId
+      IamInstanceProfile: !Ref StagingInstanceProfile
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: "0"
+          GroupSet:
+            - !Ref StagingSecurityGroup
+          SubnetId: !Ref SubnetId
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: !Ref VolumeSizeGb
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: !If [KeepRootVolume, false, true]
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 2
+      Tags:
+        - Key: Name
+          Value: !Sub "docucentral-${EnvironmentTag}"
+        - Key: Project
+          Value: DocuCentral
+        - Key: Environment
+          Value: !Ref EnvironmentTag
+
+Outputs:
+  InstanceId:
+    Description: EC2 Instance ID for SSM Session Manager access.
+    Value: !Ref StagingEC2Instance
+  AvailabilityZone:
+    Description: Availability Zone where the EC2 instance was launched.
+    Value: !GetAtt StagingEC2Instance.AvailabilityZone
+  Region:
+    Description: Deployment AWS region.
+    Value: !Ref AWS::Region
+  BucketName:
+    Description: Private staging S3 bucket name (use as S3_BUCKET in .env).
+    Value: !Ref StagingBucket
+  BucketArn:
+    Description: Private staging S3 bucket ARN.
+    Value: !GetAtt StagingBucket.Arn
+  SecurityGroupId:
+    Description: Security Group ID (TCP 80/443 inbound only).
+    Value: !Ref StagingSecurityGroup
+  SsmConnectCommand:
+    Description: AWS CLI command to open an interactive Session Manager shell (zero SSH).
+    Value: !Sub "aws ssm start-session --region ${AWS::Region} --target ${StagingEC2Instance}"
