@@ -130,7 +130,7 @@ Confirm in **AWS Console → `ap-southeast-2` (Sydney)** without upgrading from 
 4. **S3 keyless IAM & storage recovery check:**
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.staging.yml -f docker-compose.aws.yml \
-     exec -T backend uv run python -m app.storage.recovery --verify-checksums
+     exec -T backend python -m app.storage.recovery --verify-checksums
    ```
 
 ---
@@ -159,8 +159,14 @@ Confirm in **AWS Console → `ap-southeast-2` (Sydney)** without upgrading from 
     --key backups/postgres/docucentral_<UTC>_<PID>_<nonce>.dump \
     --target-db docucentral_restore_drill
   ```
-  - **Primary database protection:** `--allow-replace-primary` alone **never** authorizes dropping or replacing the primary database; a second explicit confirmation is required (either interactive exact database-name entry on a TTY, or `--yes`). Non-interactive runs without `--yes` abort immediately.
-  - Validates PostgreSQL identifiers (syntax + `<= 63` UTF-8 bytes) and rejects path traversal in `--key`.
+  - **Primary database protection:** `--allow-replace-primary` alone **never** authorizes replacing the primary database; a second explicit confirmation is required (either interactive exact database-name entry on a TTY, or `--yes`). Non-interactive runs without `--yes` abort immediately.
+  - **Safe rename-swap & rollback:** Primary replacement restores and asserts into a temp DB (`<primary>_rtmp_<nonce>`) while `backend`/`worker` keep running, then stops `backend`/`worker`, renames `<primary>` → `<primary>_prev_<nonce>` and `<temp>` → `<primary>`, restarts `backend`/`worker`, and marks the swap successful **only after** `GET /health/ready` passes. The rollback trap handles `EXIT`/`INT`/`TERM` by inspecting `pg_database` directly (not only shell flags). The old `<primary>_prev_<nonce>` DB is retained until you manually drop it.
+  - **Storage checksum failure after healthy swap:** If `--verify-storage-checksums` fails *after* `/health/ready` passes, the script does **not** roll back automatically; it exits nonzero and prints exact manual rollback commands.
+  - **Manual recovery after reboot or SIGKILL mid-swap:** Check `SELECT datname FROM pg_database ORDER BY datname;` as `postgres` in `db`:
+    1. **Only `<primary>_rtmp_<nonce>` exists alongside `<primary>`:** Swap never started; terminate connections and `DROP DATABASE :"tmp";` (primary untouched).
+    2. **`<primary>_prev_<nonce>` exists and `<primary>` is missing:** Swap stopped after rename #1; stop `backend`/`worker`, run `ALTER DATABASE :"prev" RENAME TO :"primary";`, drop any `<primary>_rtmp_<nonce>`, and start `backend`/`worker`.
+    3. **Both `<primary>_prev_<nonce>` and `<primary>` exist:** Rename completed before reboot/kill; verify `/health/ready`. If healthy, keep `<primary>` (drop `_prev_` only after confirmation); if unhealthy, stop `backend`/`worker`, rename `<primary>` → `<primary>_fail_<nonce>`, rename `<primary>_prev_<nonce>` → `<primary>`, and start `backend`/`worker`.
+  - Validates PostgreSQL identifiers (syntax + `<= 63` UTF-8 bytes, including derived temp/prev/fail names) and rejects path traversal in `--key`.
   - Verifies the **database dump SHA-256 checksum** (and sidecar filename) **before** touching PostgreSQL — kept completely separate from **application S3 object-storage integrity verification** (`--verify-storage-checksums`, which invokes `app.storage.recovery --verify-checksums`).
   - Initializes `vector` and the 4 roles via `01-init-roles.sh`, restores as `postgres` preserving ownership/ACL/RLS, and **asserts** (exiting nonzero on any failure):
     1. `vector` extension exists.
