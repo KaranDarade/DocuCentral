@@ -93,11 +93,11 @@ Confirm in **AWS Console → `ap-southeast-2` (Sydney)** without upgrading from 
    - Never store AWS access keys or secret keys in `.env`.
 6. **Validate rendered Compose configs:**
    ```bash
-   python3 deploy/scripts/check-staging-compose.py
-   python3 deploy/scripts/check-aws-compose.py --check-host-routes
+   COMPOSE_DISABLE_ENV_FILE=1 python3 deploy/scripts/check-staging-compose.py
+   COMPOSE_DISABLE_ENV_FILE=1 python3 deploy/scripts/check-aws-compose.py --check-host-routes
    docker compose -f docker-compose.yml -f docker-compose.staging.yml -f docker-compose.aws.yml config --quiet
    ```
-   *(Note: `check-aws-compose.py` validates synthetic test values, not `/opt/docucentral/.env`. The `docker compose ... config --quiet` command validates the real `/opt/docucentral/.env` configuration without printing secrets.)*
+   *(Note: Pass `COMPOSE_DISABLE_ENV_FILE=1` to both check scripts because an existing `/opt/docucentral/.env` causes a false failure. `check-aws-compose.py` validates synthetic test values, not `/opt/docucentral/.env`; `docker compose ... config --quiet` validates the real `/opt/docucentral/.env` configuration without printing secrets.)*
 7. **Sequential image build (prevents OOM during `pnpm build` + Python installs):**
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.staging.yml -f docker-compose.aws.yml build backend
