@@ -156,8 +156,8 @@ def main() -> int:
         if svc_env.get("DEV_OUTBOX_PROXY_SECRET", "") != "":
             print(f"FAIL: {svc_name} DEV_OUTBOX_PROXY_SECRET must be empty in staging", file=sys.stderr)
             return 1
-        if svc_env.get("DEV_OUTBOX_TRUSTED_CIDRS", "") != "":
-            print(f"FAIL: {svc_name} DEV_OUTBOX_TRUSTED_CIDRS must be empty in staging", file=sys.stderr)
+        if svc_env.get("DEV_OUTBOX_TRUSTED_CIDRS") != "[]":
+            print(f"FAIL: {svc_name} DEV_OUTBOX_TRUSTED_CIDRS must be '[]' in staging", file=sys.stderr)
             return 1
         if str(svc_env.get("AUDIT_ASSISTANT_ALLOW_EXTERNAL_AI", "false")).lower() != "false":
             print(

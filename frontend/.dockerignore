@@ -1,0 +1,15 @@
+node_modules/
+.next/
+.venv/
+.env
+.env.*
+.git/
+.turbo/
+.cache/
+coverage/
+playwright-report/
+test-results/
+*.tsbuildinfo
+*.log
+*.tmp
+*.bak

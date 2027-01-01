@@ -12,10 +12,11 @@ from httpx import AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.config import Settings
 from app.core.database import set_tenant_context
 from app.core.exceptions import BadRequestError, UnsupportedMediaTypeError
 from app.documents.mime import sanitize_filename, verify_uploaded_mime
-from app.storage.backend import LocalStorageBackend, S3StorageBackend
+from app.storage.backend import LocalStorageBackend, S3StorageBackend, get_storage_backend
 from tests.conftest import get_test_settings
 
 
@@ -1017,3 +1018,101 @@ async def test_cleanup_staged_upload_preserves_object_after_ambiguous_commit(
         monkeypatch.undo()
 
     assert await storage.exists(orphan_key)
+
+
+def test_s3_storage_backend_init_normalizes_blank_credentials_and_preserves_explicit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty/whitespace S3 options normalize to None for IAM role auth; explicit values stay."""
+    import boto3  # type: ignore[import-untyped]
+
+    calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    sentinel_client = object()
+
+    def _fake_boto_client(*args: Any, **kwargs: Any) -> object:
+        calls.append((args, kwargs))
+        return sentinel_client
+
+    monkeypatch.setattr(boto3, "client", _fake_boto_client)
+
+    # 1. Empty strings (e.g. Docker Compose :- interpolation) -> None for IAM provider chain
+    s3_empty = S3StorageBackend(
+        bucket="docucentral-iam-test",
+        region="ap-southeast-2",
+        endpoint_url="",
+        access_key_id="",
+        secret_access_key="",
+    )
+    assert s3_empty._client is sentinel_client
+    args, kwargs = calls[-1]
+    assert args == ("s3",)
+    assert kwargs["region_name"] == "ap-southeast-2"
+    assert kwargs["endpoint_url"] is None
+    assert kwargs["aws_access_key_id"] is None
+    assert kwargs["aws_secret_access_key"] is None
+    assert kwargs["config"].connect_timeout == 5
+    assert kwargs["config"].read_timeout == 30
+    assert kwargs["config"].retries == {"max_attempts": 3, "mode": "standard"}
+
+    # 2. Whitespace-only values -> None (never passed as explicit empty credentials)
+    S3StorageBackend(
+        bucket="docucentral-iam-test",
+        region="ap-southeast-2",
+        endpoint_url="   \t ",
+        access_key_id="  ",
+        secret_access_key="\n\t",
+    )
+    _, kwargs = calls[-1]
+    assert kwargs["endpoint_url"] is None
+    assert kwargs["aws_access_key_id"] is None
+    assert kwargs["aws_secret_access_key"] is None
+
+    # 3. Explicit static credentials without custom endpoint (trimmed)
+    S3StorageBackend(
+        bucket="docucentral-static-test",
+        region="us-east-1",
+        endpoint_url="",
+        access_key_id=" AKIAEXAMPLE ",
+        secret_access_key=" secret-example ",
+    )
+    _, kwargs = calls[-1]
+    assert kwargs["region_name"] == "us-east-1"
+    assert kwargs["endpoint_url"] is None
+    assert kwargs["aws_access_key_id"] == "AKIAEXAMPLE"
+    assert kwargs["aws_secret_access_key"] == "secret-example"
+
+    # 4. Custom S3-compatible endpoint + explicit static credentials (trimmed)
+    S3StorageBackend(
+        bucket="docucentral-r2-test",
+        region="auto",
+        endpoint_url=" https://r2.example.invalid ",
+        access_key_id=" key1 ",
+        secret_access_key=" sec1 ",
+    )
+    _, kwargs = calls[-1]
+    assert kwargs["region_name"] == "auto"
+    assert kwargs["endpoint_url"] == "https://r2.example.invalid"
+    assert kwargs["aws_access_key_id"] == "key1"
+    assert kwargs["aws_secret_access_key"] == "sec1"
+
+    # 5. get_storage_backend(Settings) wiring with blank optional S3 fields
+    settings = Settings(
+        _env_file=None,
+        app_env="test",
+        secret_key="test-secret-key-at-least-thirty-two-chars-long",
+        storage_backend="s3",
+        s3_bucket="docucentral-iam-test",
+        s3_region="ap-southeast-2",
+        s3_endpoint_url="",
+        s3_access_key_id="",
+        s3_secret_access_key="",
+    )
+    backend = get_storage_backend(settings)
+    assert isinstance(backend, S3StorageBackend)
+    assert backend._client is sentinel_client
+    _, kwargs = calls[-1]
+    assert kwargs["region_name"] == "ap-southeast-2"
+    assert kwargs["endpoint_url"] is None
+    assert kwargs["aws_access_key_id"] is None
+    assert kwargs["aws_secret_access_key"] is None
+    assert len(calls) == 5

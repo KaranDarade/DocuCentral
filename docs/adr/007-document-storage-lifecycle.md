@@ -1,6 +1,7 @@
 # ADR-007: Upload-Intent & Storage Consistency Lifecycle
 
-- **Status:** Accepted (Phase 1 `upload_intents` Schema Implemented; Upload/Storage Pipeline Planned for Phase 2, D4 Approved)
+- **Status:** Accepted (Implemented; Live AWS S3 Verification Pending)
 - **Context:** Local/S3 object storage and PostgreSQL cannot share an ACID transaction; naive compensation on ambiguous DB commit errors risks deleting committed files.
 - **Decision:** Create a durable `upload_intents` row before streaming to `.staging/<intent_id>`, validate magic bytes / ZIP-bomb / page limits (D4: 50 MB / 200 pages), promote outside the DB transaction (`os.replace` / S3 `PutObject`), and finalize TX2 with `SELECT ... FOR UPDATE` on `upload_intents` held until `documents` + `processing_jobs` + `committed` commit. Ambiguous commit errors never delete storage directly; the cross-tenant reconciler (`claim_expired_upload_intents` / `reap_stuck_upload_intents`) resolves expired intents safely.
 - **Consequences:** Eliminates the finalization-vs-reconciliation race and prevents dangling DB references.
+- **Implementation Notes (at `b017f75`):** Implemented under `backend/app/storage/` and `backend/app/documents/` with `LocalStorageBackend`, `S3StorageBackend` (streaming multipart `put_stream`, lazy `open_stream`, and blank/whitespace-to-`None` normalization in `__init__` for keyless IAM role credentials), seekable `validate_ooxml_archive` ZIP checks, ambiguous TX2 commit preservation tests (`PR #10`), and `app.storage.recovery --verify-checksums` reconciliation. Live AWS S3 bucket and IAM instance-profile verification remains pending deployment.
