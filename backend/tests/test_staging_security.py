@@ -235,6 +235,7 @@ def test_staging_compose_port_isolation_and_rendered_env(
         for list_key in (
             "cors_origins",
             "trusted_proxy_cidrs",
+            "dev_outbox_trusted_cidrs",
             "audit_assistant_trusted_ollama_hosts",
             "audit_assistant_trusted_ollama_cidrs",
         ):
@@ -267,6 +268,7 @@ def test_staging_compose_port_isolation_and_rendered_env(
         for list_key in (
             "cors_origins",
             "trusted_proxy_cidrs",
+            "dev_outbox_trusted_cidrs",
             "audit_assistant_trusted_ollama_hosts",
             "audit_assistant_trusted_ollama_cidrs",
         ):
@@ -279,6 +281,7 @@ def test_staging_compose_port_isolation_and_rendered_env(
         assert validated.audit_assistant_trusted_ollama_hosts == []
         assert validated.audit_assistant_trusted_ollama_cidrs == []
         assert validated.outbound_webhooks_enabled is False
+        assert validated.dev_outbox_trusted_cidrs == []
         if svc_name == "backend":
             assert validated.trusted_proxy_cidrs == ["172.30.0.2/32"]
 
@@ -359,3 +362,79 @@ def test_app_env_trusted_proxy_cidrs_and_smtp_tls_validation() -> None:
                     "smtp_use_tls": False,
                 }
             )
+
+
+def _valid_aws_compose_env() -> dict[str, str]:
+    env = _valid_staging_compose_env()
+    env.update(
+        {
+            "COMPOSE_DISABLE_ENV_FILE": "1",
+            "STAGING_DOMAIN": "docucentral-demo.duckdns.org",
+            "CORS_ORIGINS": '["https://docucentral-demo.duckdns.org"]',
+            "FRONTEND_URL": "https://docucentral-demo.duckdns.org",
+            "STORAGE_BACKEND": "s3",
+            "S3_BUCKET": "docucentral-staging-123456789012-ap-southeast-2",
+            "S3_REGION": "ap-southeast-2",
+            "EMAIL_PROVIDER": "console",
+            "AI_PROVIDER": "deterministic",
+            "EMBEDDING_PROVIDER": "deterministic",
+        }
+    )
+    env.pop("SMTP_HOST", None)
+    return env
+
+
+@pytest.mark.parametrize(
+    ("compose_files", "env_builder"),
+    [
+        (["docker-compose.yml", "docker-compose.staging.yml"], _valid_staging_compose_env),
+        (
+            ["docker-compose.yml", "docker-compose.staging.yml", "docker-compose.aws.yml"],
+            _valid_aws_compose_env,
+        ),
+    ],
+    ids=["staging", "aws"],
+)
+def test_compose_rendered_env_vars_parse_via_settings_without_stripping_empty_strings(
+    compose_files: list[str],
+    env_builder: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Build Settings directly from raw rendered Compose os.environ (keeping '' intact)."""
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
+        pytest.skip("docker CLI is not available in this test environment")
+
+    compose_env = {**env_builder(), "COMPOSE_DISABLE_ENV_FILE": "1"}
+    cmd = [docker_bin, "compose"]
+    for cf in compose_files:
+        cmd.extend(["-f", cf])
+    cmd.extend(["config", "--format", "json"])
+    proc = subprocess.run(  # noqa: S603
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=compose_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    services = json.loads(proc.stdout)["services"]
+
+    for svc_name in ("backend", "worker"):
+        raw_env: dict[str, Any] = services[svc_name]["environment"]
+        assert raw_env["DEV_OUTBOX_TRUSTED_CIDRS"] == "[]"
+        assert raw_env["DEV_OUTBOX_PROXY_SECRET"] == ""
+
+        with monkeypatch.context() as mp:
+            for key in list(os.environ.keys()):
+                mp.delenv(key, raising=False)
+            for key, value in raw_env.items():
+                mp.setenv(key, str(value))
+
+            loaded = Settings(_env_file=None)
+        assert loaded.app_env == "production"
+        assert loaded.dev_outbox_trusted_cidrs == []
+        assert loaded.dev_outbox_proxy_secret == ""
+        assert loaded.outbound_webhooks_enabled is False
+        assert loaded.audit_assistant_allow_external_ai is False

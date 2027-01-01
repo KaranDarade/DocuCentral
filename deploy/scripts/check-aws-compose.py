@@ -266,7 +266,7 @@ def _check_env_and_health(
         "EMBEDDING_PROVIDER": "deterministic",
         "EMAIL_PROVIDER": "console",
         "DEV_OUTBOX_PROXY_SECRET": "",
-        "DEV_OUTBOX_TRUSTED_CIDRS": "",
+        "DEV_OUTBOX_TRUSTED_CIDRS": "[]",
     }
     for svc_name in ("backend", "worker"):
         svc_env = dict(services[svc_name].get("environment") or {})

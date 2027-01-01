@@ -45,7 +45,7 @@ services:
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-deterministic}
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
       DEV_OUTBOX_PROXY_SECRET: ""
-      DEV_OUTBOX_TRUSTED_CIDRS: ""
+      DEV_OUTBOX_TRUSTED_CIDRS: "[]"
     networks:
       default:
         ipv4_address: ${AWS_BACKEND_IP:-10.250.0.11}
@@ -78,7 +78,7 @@ services:
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-deterministic}
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:-console}
       DEV_OUTBOX_PROXY_SECRET: ""
-      DEV_OUTBOX_TRUSTED_CIDRS: ""
+      DEV_OUTBOX_TRUSTED_CIDRS: "[]"
     networks:
       default:
         ipv4_address: ${AWS_WORKER_IP:-10.250.0.12}
