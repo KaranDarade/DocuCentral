@@ -1251,6 +1251,7 @@ test("Phase 3 Stage 4 – AI Audit Assistant end-to-end integration, RBAC, priva
 
 test("Security headers, CSP, API inline-preview passthrough, and PDF/image/outbox previews", async ({
   page,
+  browser,
 }) => {
   const cspViolations: Array<{
     blockedURI: string;
@@ -1260,6 +1261,10 @@ test("Security headers, CSP, API inline-preview passthrough, and PDF/image/outbo
   const pageErrors: string[] = [];
 
   await page.addInitScript(() => {
+    Object.defineProperty(navigator, "pdfViewerEnabled", {
+      configurable: true,
+      get: () => true,
+    });
     window.addEventListener("securitypolicyviolation", (ev) => {
       const w = window as unknown as {
         __cspViolations?: Array<{
@@ -1399,6 +1404,38 @@ test("Security headers, CSP, API inline-preview passthrough, and PDF/image/outbo
   await expect(pdfFrame).toBeVisible();
   expect(await pdfFrame.getAttribute("src")).toMatch(/^blob:/);
   await collectViolations();
+
+  // Verify fallback when navigator.pdfViewerEnabled is false (e.g. Android Chrome / headless Chromium)
+  const fallbackCtx = await browser.newContext();
+  const fallbackPage = await fallbackCtx.newPage();
+  fallbackPage.on("pageerror", (err) => pageErrors.push(err.message));
+  await fallbackPage.addInitScript(() => {
+    Object.defineProperty(navigator, "pdfViewerEnabled", {
+      configurable: true,
+      get: () => false,
+    });
+  });
+  await fallbackPage.goto("/login");
+  await fallbackPage.getByLabel(/work email/i).fill(email);
+  await fallbackPage.getByLabel(/^password$/i).fill("StrongPassword123!");
+  await fallbackPage.getByRole("button", { name: /sign in/i }).click();
+  await expect(fallbackPage).toHaveURL(/\/overview/, { timeout: 20_000 });
+  await fallbackPage.getByRole("link", { name: /^documents$/i }).click();
+  await expect(fallbackPage).toHaveURL(/\/documents$/);
+  await fallbackPage.getByRole("link", { name: "CSP PDF Sample" }).click();
+  await expect(fallbackPage).toHaveURL(/\/documents\/[a-f0-9-]+/, {
+    timeout: 20_000,
+  });
+  await fallbackPage
+    .getByRole("button", { name: /original file preview/i })
+    .click();
+  await expect(
+    fallbackPage.getByRole("button", { name: "Open PDF" }),
+  ).toBeVisible();
+  await expect(
+    fallbackPage.locator('iframe[title="CSP PDF Sample"]'),
+  ).toHaveCount(0);
+  await fallbackCtx.close();
 
   // Open PNG document detail -> verify inline <img> blob preview
   await page.getByRole("link", { name: /^documents$/i }).click();

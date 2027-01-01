@@ -38,11 +38,26 @@ export function DocumentFilePreview({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
+  const [pdfViewerDisabled, setPdfViewerDisabled] = useState(false);
 
   const canInlinePreview = INLINE_PREVIEW_MIMES.has(mimeType);
+  const isPdf = (previewMime ?? mimeType) === "application/pdf";
 
   useEffect(() => {
-    if (!documentId || !activeOrgId || !canInlinePreview) {
+    setPdfViewerDisabled(
+      typeof navigator !== "undefined" && navigator.pdfViewerEnabled === false,
+    );
+  }, []);
+
+  useEffect(() => {
+    if (
+      !documentId ||
+      !activeOrgId ||
+      !canInlinePreview ||
+      (mimeType === "application/pdf" &&
+        typeof navigator !== "undefined" &&
+        navigator.pdfViewerEnabled === false)
+    ) {
       return;
     }
     let active = true;
@@ -129,6 +144,27 @@ export function DocumentFilePreview({
         >
           <Download className="h-3.5 w-3.5" aria-hidden="true" />
           {downloading ? "Downloading..." : "Download Original File"}
+        </Button>
+      </div>
+    );
+  }
+
+  if (isPdf && pdfViewerDisabled) {
+    return (
+      <div className="space-y-3">
+        <Alert variant="info">
+          Inline PDF preview isn&apos;t supported in this browser. Open the PDF
+          to view it directly.
+        </Alert>
+        {errorMsg ? <Alert variant="error">{errorMsg}</Alert> : null}
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={handleDownload}
+          disabled={downloading}
+        >
+          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+          {downloading ? "Opening..." : "Open PDF"}
         </Button>
       </div>
     );

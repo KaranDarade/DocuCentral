@@ -378,6 +378,255 @@ describe("QA Stabilization & A11y Regressions", () => {
     });
   });
 
+  it("DocumentFilePreview shows Open PDF fallback instead of iframe when navigator.pdfViewerEnabled is false", async () => {
+    useOrgStore.getState().setActiveOrgId("org-1");
+    const origPdfViewerDesc = Object.getOwnPropertyDescriptor(
+      navigator,
+      "pdfViewerEnabled",
+    );
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const createSpy = vi
+      .fn()
+      .mockReturnValue("blob:http://localhost:3000/download-pdf");
+    const revokeSpy = vi.fn();
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+
+    Object.defineProperty(navigator, "pdfViewerEnabled", {
+      configurable: true,
+      value: false,
+    });
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value: createSpy,
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value: revokeSpy,
+    });
+
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(new Blob(["%PDF-1.4"], { type: "application/pdf" }), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/pdf",
+            "Content-Disposition": 'attachment; filename="invoice.pdf"',
+          },
+        }),
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const { unmount } = renderWithQuery(
+        <DocumentFilePreview
+          documentId="doc-pdf"
+          title="Mobile PDF Preview"
+          originalFilename="invoice.pdf"
+          mimeType="application/pdf"
+        />,
+      );
+
+      const openButton = await screen.findByRole("button", {
+        name: "Open PDF",
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        /inline pdf preview/i,
+      );
+      expect(screen.queryByTitle("Mobile PDF Preview")).not.toBeInTheDocument();
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      fireEvent.click(openButton);
+      await waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      });
+      expect(String(fetchMock.mock.calls[0][0])).toContain(
+        "/api/v1/documents/doc-pdf/download",
+      );
+      expect(String(fetchMock.mock.calls[0][0])).not.toContain("inline=true");
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeSpy).toHaveBeenCalledWith(
+        "blob:http://localhost:3000/download-pdf",
+      );
+      unmount();
+    } finally {
+      clickSpy.mockRestore();
+      if (origPdfViewerDesc) {
+        Object.defineProperty(navigator, "pdfViewerEnabled", origPdfViewerDesc);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>)
+          .pdfViewerEnabled;
+      }
+      Object.defineProperty(URL, "createObjectURL", {
+        configurable: true,
+        writable: true,
+        value: origCreate,
+      });
+      Object.defineProperty(URL, "revokeObjectURL", {
+        configurable: true,
+        writable: true,
+        value: origRevoke,
+      });
+    }
+  });
+
+  it("DocumentFilePreview renders iframe when navigator.pdfViewerEnabled is true", async () => {
+    useOrgStore.getState().setActiveOrgId("org-1");
+    const origPdfViewerDesc = Object.getOwnPropertyDescriptor(
+      navigator,
+      "pdfViewerEnabled",
+    );
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+
+    Object.defineProperty(navigator, "pdfViewerEnabled", {
+      configurable: true,
+      value: true,
+    });
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue("blob:http://localhost:3000/desktop-pdf"),
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(() =>
+        Promise.resolve(
+          new Response(new Blob(["%PDF-1.4"], { type: "application/pdf" }), {
+            status: 200,
+            headers: { "Content-Type": "application/pdf" },
+          }),
+        ),
+      ),
+    );
+
+    try {
+      const { unmount } = renderWithQuery(
+        <DocumentFilePreview
+          documentId="doc-pdf"
+          title="Desktop PDF Preview"
+          originalFilename="sample.pdf"
+          mimeType="application/pdf"
+        />,
+      );
+
+      const iframe = await screen.findByTitle("Desktop PDF Preview");
+      expect(iframe.tagName).toBe("IFRAME");
+      expect(iframe).toHaveAttribute(
+        "src",
+        "blob:http://localhost:3000/desktop-pdf",
+      );
+      expect(
+        screen.queryByRole("button", { name: "Open PDF" }),
+      ).not.toBeInTheDocument();
+      unmount();
+    } finally {
+      if (origPdfViewerDesc) {
+        Object.defineProperty(navigator, "pdfViewerEnabled", origPdfViewerDesc);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>)
+          .pdfViewerEnabled;
+      }
+      Object.defineProperty(URL, "createObjectURL", {
+        configurable: true,
+        writable: true,
+        value: origCreate,
+      });
+      Object.defineProperty(URL, "revokeObjectURL", {
+        configurable: true,
+        writable: true,
+        value: origRevoke,
+      });
+    }
+  });
+
+  it("DocumentFilePreview keeps image preview unchanged when navigator.pdfViewerEnabled is false", async () => {
+    useOrgStore.getState().setActiveOrgId("org-1");
+    const origPdfViewerDesc = Object.getOwnPropertyDescriptor(
+      navigator,
+      "pdfViewerEnabled",
+    );
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+
+    Object.defineProperty(navigator, "pdfViewerEnabled", {
+      configurable: true,
+      value: false,
+    });
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue("blob:http://localhost:3000/preview-img"),
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(),
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(() =>
+        Promise.resolve(
+          new Response(new Blob(["png-bytes"], { type: "image/png" }), {
+            status: 200,
+            headers: { "Content-Type": "image/png" },
+          }),
+        ),
+      ),
+    );
+
+    try {
+      const { unmount } = renderWithQuery(
+        <DocumentFilePreview
+          documentId="doc-img"
+          title="Receipt Image"
+          originalFilename="receipt.png"
+          mimeType="image/png"
+        />,
+      );
+
+      const img = await screen.findByAltText("Receipt Image");
+      expect(img.tagName).toBe("IMG");
+      expect(img).toHaveAttribute(
+        "src",
+        "blob:http://localhost:3000/preview-img",
+      );
+      expect(
+        screen.queryByRole("button", { name: "Open PDF" }),
+      ).not.toBeInTheDocument();
+      unmount();
+    } finally {
+      if (origPdfViewerDesc) {
+        Object.defineProperty(navigator, "pdfViewerEnabled", origPdfViewerDesc);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>)
+          .pdfViewerEnabled;
+      }
+      Object.defineProperty(URL, "createObjectURL", {
+        configurable: true,
+        writable: true,
+        value: origCreate,
+      });
+      Object.defineProperty(URL, "revokeObjectURL", {
+        configurable: true,
+        writable: true,
+        value: origRevoke,
+      });
+    }
+  });
+
   it("QA-05: ChatPage passes selected document_ids when creating a scoped conversation", async () => {
     useOrgStore.getState().setActiveOrgId("org-1");
     let createdPayload: { document_ids?: string[] } | null = null;
